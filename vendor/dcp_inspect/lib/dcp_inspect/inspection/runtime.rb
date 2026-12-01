@@ -2465,7 +2465,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
   end
   marker_result[:records].each do |marker|
     report << "Marker #{marker[:label]}: reel #{marker[:reel]}, offset #{marker[:offset]}, " +
-      (marker[:seconds] ? "composition position #{marker[:seconds]} s" : 'outside playback window or timeline unavailable')
+      (marker[:seconds] ? "composition position #{Timing.format_position(Rational(marker[:seconds]), composition_edit_rate)}" : 'outside playback window or timeline unavailable')
   end
   if cpl_model && (marker_result[:records].any? || marker_result[:errors].any?)
     inspection_run.add_check(cpl_model, :markers, marker_result[:errors].empty? ? :ok : :error,

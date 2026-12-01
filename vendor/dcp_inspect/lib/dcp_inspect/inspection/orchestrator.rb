@@ -934,6 +934,9 @@ module DcpInspect
         if options.audio_analysis == false
           info << 'Audio analysis skipped' unless cpls.empty?
         end
+        if options.j2k_headers == false
+          info << 'J2K header inspection skipped' unless cpls.empty?
+        end
         info << 'Found ' + [ am_info, pkl_info, cpl_info ].join( ', ' )
         info << "#{ amount( 'Error', errors ) }#{ errors.size == 0 ? ' ✅' : ' ❌' }, #{ amount( 'Hint', hints ) }"
         tfs_dashboard.final_summary( info ) if tfs_dashboard

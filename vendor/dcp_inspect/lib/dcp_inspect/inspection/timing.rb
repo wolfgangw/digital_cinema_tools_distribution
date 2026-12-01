@@ -38,6 +38,14 @@ module DcpInspect
         hours, minutes = minutes.divmod(60)
         format('%02d:%02d:%02d:%02d', hours, minutes, seconds, frames)
       end
+
+      def format_position(seconds, edit_rate)
+        if edit_rate && edit_rate.denominator == 1
+          frames = seconds * edit_rate
+          return format_units(frames.numerator, edit_rate) if frames.denominator == 1
+        end
+        format('%.3f s', seconds)
+      end
     end
   end
 end
