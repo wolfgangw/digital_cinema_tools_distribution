@@ -245,7 +245,6 @@ def initialize(options:, logger: nil, stdout: $stdout, dashboard: nil, started_a
   @signed_pkls_count = 0
   @signed_pkls_verified_count = 0
   @encrypted_compositions = 0
-  @dcp_inspect_temp = nil
 
   validate_schema_store!
 end
@@ -254,13 +253,9 @@ def call(path)
   @mxf_metadata = {}
   @media_inspections = {}
   @mca_headers = {}
-  @dcp_inspect_temp = Pipe.new if options.audio_analysis || options.image_analysis
   inspection = dcp_inspect(options, path)
   print_inspection_messages(inspection) unless logger.is_quiet
   inspection
-ensure
-  @dcp_inspect_temp&.remove
-  @dcp_inspect_temp = nil
 end
 
 def backend_description
@@ -395,26 +390,6 @@ end # MxfTools
 include MxfTools
 
 
-class Pipe
-  def initialize
-    @pipename = "#{ AppName }_#{ rand( 2 ** 32 ).to_s( 16 ) }"
-    @pipe = nil
-    make_pipe
-  end
-  def remove
-    File.delete(path) if File.exist?(path)
-  end
-  def path
-    "/tmp/#{ @pipename }"
-  end
-  private
-  def make_pipe
-    system('mkfifo', path) || raise("Could not create FIFO #{path}")
-    @pipe = self.path
-  end
-end # Pipe
-
-
 def bars( list )
   level = '█▇▆▅▄▃▂▁'
   '|' + list.inject( [] ) do |ary, value|
@@ -424,7 +399,7 @@ def bars( list )
     else
       case value.to_f.abs
       when 0.0
-        level_index = level[ 0 ]
+        level_index = 0
       else
         level_index = [ 0, ( Math.log2 value.to_f.abs ).to_i.abs, level.size - 1 ].sort[ 1 ] # clamp between 0 and level.size - 1
       end
@@ -503,25 +478,6 @@ def parse_ffmpeg_audio_analysis( stderr )
   stats
 end
 
-def audio_analysis_report( stats )
-  return '' unless stats
-  return "Audio analysis failed: #{ stats[ :error ] }" if stats[ :error ]
-  return 'No audio signal: RMS -inf dBFS, Peak -inf dBFS' if stats[ :silent ]
-
-  parts = []
-  if stats[ :integrated_lufs ]
-    parts << "Asset loudness #{format('%.1f', stats[:integrated_lufs])} LUFS I (all channels; not composition programme loudness)"
-  end
-  parts << "LRA #{ format( '%.1f', stats[ :lra_lu ] ) } LU" if stats[ :lra_lu ]
-  if stats[ :pk_lev_db ] && stats[ :pk_lev_db ][ :overall ]
-    peak_channels = stats[ :pk_lev_db ][ :channels ].compact
-    parts << "Peak #{ stats[ :pk_lev_db ][ :overall ] } dBFS #{ bars( peak_channels ) }"
-  elsif stats[ :true_peak_dbfs ]
-    parts << "True peak #{ stats[ :true_peak_dbfs ] } dBFS"
-  end
-  parts.join( ' ' )
-end
-
 def audio_progress_duration_label( seconds )
   total = [ seconds.to_f.round, 0 ].max
   hours = total / 3600
@@ -535,37 +491,6 @@ def audio_progress_line( label, percent, current_seconds, total_seconds )
   total = audio_progress_duration_label( total_seconds )
   "#{ label }: Audio analysis: #{ percent }% #{ current }/#{ total }"
 end
-
-def audio_characteristics( pipe, asset_file, channel_count, entry_point, duration, edit_rate, key = nil, logger = nil, label = 'Audio' )
-  total_seconds = edit_rate.to_f.positive? ? duration.to_f / edit_rate.to_f : 0.0
-  unwrap_args = [ 'asdcp-unwrap', '-f', entry_point.to_s, '-d', duration.to_s ]
-  unwrap_args += [ '-k', key ] if key
-  unwrap_args += [ asset_file, pipe.path ]
-
-  ffmpeg_args = [
-    'ffmpeg', '-hide_banner', '-nostats', '-nostdin', '-v', 'info',
-    '-progress', 'pipe:1',
-    '-f', 'wav', '-i', pipe.path,
-    '-filter_complex', 'ebur128=peak=true,astats=metadata=0:reset=0',
-    '-f', 'null', '-'
-  ]
-
-  logger.cr( audio_progress_line( label, 0, 0, total_seconds ) ) if logger
-  stderr_text = DcpInspect::Inspection::AudioAnalysis.run(unwrap_args, ffmpeg_args) do |line|
-    next unless line =~ /^out_time_(?:us|ms)=(\d+)/
-
-    current_seconds = Regexp.last_match( 1 ).to_i / 1_000_000.0
-    percent = total_seconds.positive? ? [ ( current_seconds * 100 / total_seconds ).to_i, 100 ].min : 0
-    logger.cr( audio_progress_line( label, percent, current_seconds, total_seconds ) ) if logger
-  end
-  stats = parse_ffmpeg_audio_analysis( stderr_text )
-  unless stats[ :integrated_lufs ] && stats.dig( :pk_lev_db, :overall )
-    raise DcpInspect::Inspection::AudioAnalysis::Error, 'ffmpeg returned no complete loudness/peak measurements'
-  end
-  logger.cr( audio_progress_line( label, 100, total_seconds, total_seconds ) ) if logger
-  stats
-end
-
 
 # lib/magic_strings.rb
 MStr = DcpInspect::Inspection::Vocabulary
@@ -1598,6 +1523,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
   observed_encrypted_assets = []
   supplemental_refs = { :main_picture => 0, :main_sound => 0, :main_subtitle => 0, :main_caption => 0, :aux_data => 0 }
 
+  sound_windows = Array.new(reels.size) { [] }
   reels.each_with_index do |reel, index|
     reel_no = index + 1
     cpl_model.reel( reel_no ) if cpl_model
@@ -1627,7 +1553,6 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
     # Check a whole bunch of other things
     assets.each do |asset|
       meta = nil
-      asset_snippet = nil
 
       #
       # CompositionMetadataAsset is already handled
@@ -1836,9 +1761,6 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
                   cpl_errors = true
                 end
               end
-              if sane_IntrinsicDuration_EntryPoint_Duration
-                asset_snippet = [ 'ask', entry_point.to_s, duration.to_s ].join( '_' ).to_sym
-              end
 
               # Check picture
               case asset.node_name
@@ -1982,55 +1904,6 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
                   cpl_errors = true
                 end
 
-                # Edit rate
-                # Audio characteristics (EBU R-128 loudness, peak levels, silent channels)
-                audio_stats[ asset_id ] ||= Hash.new
-                dkdms = Hash.new
-                if options.audio_analysis
-                  if sane_IntrinsicDuration_EntryPoint_Duration
-                    audio_stats[ asset_id ][ asset_snippet ] ||= nil
-
-                    if meta[ 'EncryptedEssence' ] == 'Yes'
-                      if dkdms[ cpl_id ]
-                        if dkdms[ cpl_id ][ asset_key_id ]
-                          key = dkdms[ cpl_id ][ asset_key_id ]
-                        else
-                          hints << "#{ cpl_reel }: MainSound: Audio analysis requested but got no key for asset #{ asset_id }: Not yet implemented"
-                          key = nil
-                        end
-                      else
-                        hints << "#{ cpl_reel }: MainSound: Audio analysis requested but got no DKDM for CPL #{ cpl_id }: Not yet implemented"
-                        key = nil
-                      end
-                    else
-                      key = nil
-                    end
-
-                    if @dcp_inspect_temp
-                      if audio_stats[ asset_id ][ asset_snippet ]
-                        @logger.info "#{ cpl_reel }: Audio analysis: Seen #{ asset_id }:#{ entry_point }:#{ duration } before. Using previous result"
-                      else
-                        audio_progress_label = "CPL #{ cpl_id.split( '-' ).first } R#{ reel_no } MainSound"
-                        if key || meta[ 'EncryptedEssence' ] == 'No'
-                          begin
-                            audio_stats[ asset_id ][ asset_snippet ] = audio_characteristics( @dcp_inspect_temp, asset_file, audio_channel_count, entry_point, duration, edit_rate, key, @logger, audio_progress_label )
-                            @logger.info "#{ cpl_reel }: Audio analysis: Done"
-                          rescue DcpInspect::Inspection::AudioAnalysis::Error => error
-                            audio_stats[ asset_id ][ asset_snippet ] = { :error => error.message }
-                            errors << "#{ cpl_reel }: Audio analysis failed ❌: #{ error.message }"
-                            cpl_errors = true
-                            @logger.errors errors.last
-                          end
-                        end
-                      end
-                    else
-                      hints << "#{ cpl_reel }: MainSound: Audio analysis requested but got no temp location to write to"
-                    end
-
-                  end
-                end
-
-
               end # Check audio (MainSound)
 
 
@@ -2061,7 +1934,6 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
                   ( audio_sampling_rate == '48000/1' ? '48kHz' : audio_sampling_rate == '96000/1' ? '96kHz' : audio_sampling_rate ) + ' ' +
                   ( ( meta[ 'QuantizationBits' ] || 'QuantizationBits:' + MStr::AssetTypeUnknown ) + 'bps' )
                   : '',
-                asset.node_name =~ /Sound/ ? audio_stats[ asset_id ] ? audio_stats[ asset_id ][ asset_snippet ] ? audio_analysis_report( audio_stats[ asset_id ][ asset_snippet ] ) : '' : '' : '',
                 meta[ 'EssenceType' ] || 'EssenceType:' + MStr::AssetTypeUnknown
               ].reject { |e| e.nil? or e.empty? }.join( ', ' )
 
@@ -2155,6 +2027,17 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
 
         end # if dict[ asset_id ]
       end # if dict
+
+      if options.audio_analysis && asset.node_name == 'MainSound'
+        window = main_sound_window(asset_file, meta, entry_point, duration, edit_rate, timing_valid)
+        sound_windows[index] << window
+        reel_audio = programme_measurement([window], "CPL #{cpl_id.split('-').first} R#{reel_no} MainSound", audio_stats)
+        if reel_audio[:error]
+          errors << "#{cpl_reel}: MainSound loudness failed: #{reel_audio[:error]}"
+          cpl_errors = true
+        end
+        meta_report = [meta_report, reel_audio_report(reel_audio)].compact.join(', ')
+      end
 
       if inspection_run
         asset_file_for_model = dict && dict[ asset_id ] ? package( dict[ asset_id ] ) : nil
@@ -2546,7 +2429,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
   end
 
   if options.audio_analysis
-    measurement = composition_audio_measurement(composition_references, reels.size, dict, timing_complete)
+    measurement = composition_audio_measurement(sound_windows, timing_complete, audio_stats)
     audio_failed = record_composition_audio(measurement, cpl_id, report, errors, hints, inspection_run, cpl_model)
     cpl_errors ||= audio_failed
   end
@@ -2645,9 +2528,6 @@ end
 
 
 def graceful_shutdown( options, args, crash = false )
-  if @dcp_inspect_temp
-    @dcp_inspect_temp.remove
-  end
   write_logfiles( options, args )
   if crash
     dcp_inspect_crashed_get_in_touch

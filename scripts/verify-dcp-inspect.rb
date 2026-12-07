@@ -9,7 +9,7 @@ begin
   DcpInspectRelease.smoke_test(root)
   if ARGV.include?('--runtime')
     %w[nokogiri ttfunk base64 openssl].each { |name| require name }
-    %w[asdcp-info asdcp-unwrap ffmpeg mkfifo].each do |command|
+    %w[asdcp-info asdcp-unwrap ffmpeg].each do |command|
       found = ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).any? do |directory|
         path = File.join(directory, command)
         File.file?(path) && File.executable?(path)

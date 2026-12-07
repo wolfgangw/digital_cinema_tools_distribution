@@ -98,7 +98,7 @@ module DcpInspect
 
     def validate_required_commands!(options)
       commands = ['asdcp-info']
-      commands.concat(%w[asdcp-unwrap ffmpeg]) if options.audio_analysis
+      commands << 'ffmpeg' if options.audio_analysis
       missing = commands.reject { |command| command_exists?(command) }
       return if missing.empty?
 

@@ -119,7 +119,7 @@ class DcpInspectDistributionTest < Minitest::Test
 
   def test_runtime_verifier_rejects_missing_audio_filters
     Dir.mktmpdir do |directory|
-      %w[asdcp-info asdcp-unwrap ffmpeg mkfifo].each do |name|
+      %w[asdcp-info asdcp-unwrap ffmpeg].each do |name|
         path = File.join(directory, name)
         File.write(path, "#!/bin/sh\nexit 0\n")
         File.chmod(0o755, path)
