@@ -28,6 +28,7 @@ module DcpInspect
         options.j2k_headers = configuration.j2k_headers
         options.schema_validate = configuration.schema_validate
         options.as_asset_store = configuration.as_asset_store
+        options.follow_symlinks = configuration.follow_symlinks
         options.verbosity = configuration.verbosity
         options.dump_model = configuration.dump_model
         options.tfs = configuration.tui
@@ -44,6 +45,7 @@ module DcpInspect
           j2k_headers: true,
           schema_validate: true,
           as_asset_store: false,
+          follow_symlinks: false,
           verbosity: %w[debug dev],
           logfile: nil,
           logfile_append: nil,
@@ -76,6 +78,9 @@ module DcpInspect
           parser.on("--no-schema", "Skip schema checks") { options.schema_validate = false }
           parser.on("-s", "--as-asset-store", "Merge all collected AssetMap dictionaries") do
             options.as_asset_store = true
+          end
+          parser.on("--symlinks", "Discover DCPs through top-level staging directory links") do
+            options.follow_symlinks = true
           end
           parser.on("-l", "--logfile path", String, "Write full report to logfile") { |path| options.logfile = path }
           parser.on("--la", "--logfile-append path", String, "Append full report to logfile") do |path|

@@ -144,7 +144,6 @@ NO_VALID_AUTOLOG_FILENAME = 27
 PictureBitrateMaxDCI = 250.0 # Mb/s
 PictureBitrateMaxDCISafetyMargin = 2.0 # percent
 PictureBitrateMaxDCISafe = ( PictureBitrateMaxDCI / 100 * ( 100 - PictureBitrateMaxDCISafetyMargin ) ).round( 2 )
-PictureBitrateMaxHFR = 400.0 # Mb/s
 
 # Required libs
 required_libs = [
@@ -332,9 +331,11 @@ module MxfTools
   end
 
   def mxf_inspect( filename )
+    stereo_args = []
     out, err, = Shell.asdcp_mxf_info( filename )
     if err =~ /EditRate and SampleRate do not match/ and err =~ /File may contain JPEG Interop stereoscopic images/
       # With 1.12.58 this is not required anymore. Keep it for backwards compat
+      stereo_args = ['-3']
       out, err, = Shell.asdcp_mxf_interop_stereoscopic_info( filename )
     end
 
@@ -367,7 +368,28 @@ module MxfTools
              nil
            end
     ]
-    return Hash[ out << et ]
+    metadata = Hash[out << et]
+    if [MStr::Pictures, MStr::Stereoscopic_pictures].include?(et.last)
+      # Some asdcplib versions cannot use -c with non-picture essence.
+      header, = Open3.capture3('asdcp-info', *stereo_args, '-H', '-c', filename, binmode: true)
+      metadata['PictureEssenceCoding'] = header[/^PictureEssenceCoding: (.+)$/, 1]
+      # -d prints an all-zero COD summary even when the optional ST 422
+      # CodingStyleDefault property is absent. Read NL from the property itself.
+      metadata.delete('DecompositionLevels')
+      declared = declared_decomposition_levels(header)
+      metadata['DecompositionLevels'] = declared if declared
+    end
+    metadata
+  end
+
+  def declared_decomposition_levels(header)
+    descriptors = header.scan(/^.*\(JPEG2000PictureSubDescriptor\)\r?\n((?:[^\n]+\n)*)/n)
+    return unless descriptors.size == 1
+
+    hex = descriptors.first.first[/^ *CodingStyleDefault = ([0-9a-fA-F]+)\s*$/, 1]
+    return unless hex && hex.size.even? && hex.size >= 20
+
+    hex[10, 2].to_i(16)
   end
 end # MxfTools
 include MxfTools
@@ -892,7 +914,10 @@ def schema_validate_xml( xml, file )
   case asdcp_type
     # special handling as DCSubtitle files are not namespaced
   when 'DCSubtitle'
-    xsd_file = 'DCSubtitle.v1.mattsson.xsd'
+    xsd_file = SubtitleInspection::INTEROP_SUBTITLE_SCHEMAS[ xml.root[ 'Version' ] || '1.0' ]
+    unless xsd_file
+      return false, unknown_interop_schema_findings(xml).map { |finding| "#{file}: #{finding[:message]}" }
+    end
   else
     case asdcp_type
     when 'AssetMap'
@@ -1563,7 +1588,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
   is_stereoscopic = Array.new # build a flag for naming convention checks
   composition_picture_aspect_ratios = Array.new
   composition_picture_resolutions = Array.new
-  composition_picture_decomposition_levels = Array.new
+  reel_levels = {}
   composition_picture_bitrates_max = Array.new
   composition_picture_bitrates_avg = Array.new
   composition_sound_channel_formats = Array.new
@@ -1617,7 +1642,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
       when 'MainSound'
         reels_references[ index ][ :sound ] = true
       when 'MainSubtitle'
-        reels_references[ index ][ :subtitle ] = true
+        reels_references[ index ][ :subtitle ] = true if asset.namespace&.href == cpl_ns
       when 'ClosedCaption'
         reels_references[ index ][ :caption ] = true
       end
@@ -1696,7 +1721,12 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
 
               composition_immersive_ids << asset_id if meta['EssenceType'] == MStr::Atmos
               media_result = inspect_media_headers(asset_file, meta)
-              media_failed = record_media_headers(media_result, "#{cpl_reel}: #{asset.node_name} #{asset_id}", errors, hints, report, inspection_run, cpl_model)
+              # Reel start on the composition timeline. Only known while every asset
+              # so far has a sane EditRate/EntryPoint/Duration (timing_complete).
+              # Stereoscopic essence: two codestreams per edit unit (SMPTE ST 429-10).
+              media_timeline = timing_complete ? { start: total_seconds, entry: entry_point, duration: duration, rate: edit_rate,
+                per_unit: meta['EssenceType'] == MStr::Stereoscopic_pictures ? 2 : 1 } : nil
+              media_failed = record_media_headers(media_result, "#{cpl_reel}: #{asset.node_name} #{asset_id}", errors, hints, report, inspection_run, cpl_model, media_timeline)
               cpl_errors ||= media_failed
 
               # Check asset Id for RFC-4122 compliance. All assets except DCSubtitle require this
@@ -1814,17 +1844,17 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
               case asset.node_name
               when 'MainPicture', 'MainStereoscopicPicture'
 
-                # decomposition levels
-                if meta['EssenceType'] == MStr::Mpeg2
-                  # MPEG2 has no JPEG2000 decomposition levels.
-                elsif meta[ 'DecompositionLevels' ]
-                  picture_decomposition_levels = meta[ 'DecompositionLevels' ].to_i
-                  composition_picture_decomposition_levels << picture_decomposition_levels
-                else
-                  picture_decomposition_levels = nil
-                  composition_picture_decomposition_levels << nil
-                  errors << "#{ cpl_reel }: Expected to read image DecompositionLevels value but got nil ❌"
-                  cpl_errors = true
+                if [MStr::Pictures, MStr::Stereoscopic_pictures].include?(meta['EssenceType'])
+                  observed = media_result&.dig(:data, :observed_decomposition_levels)
+                  declared = Timing.units(meta['DecompositionLevels'])
+                  if observed && !observed.empty?
+                    reel_levels[reel_no] = [observed, 'observed']
+                  elsif declared
+                    reel_levels[reel_no] = [[declared], 'MXF declaration']
+                    reels_report << "#{cpl_reel}: JPEG2000 decomposition levels #{declared} (MXF declaration; essence levels unavailable)"
+                  else
+                    hints << "#{cpl_reel}: JPEG2000 decomposition levels unavailable from essence and MXF metadata"
+                  end
                 end
 
                 # width and height
@@ -1878,27 +1908,20 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
                 end
                 composition_picture_resolutions << picture_dimensions_moniker
 
-                # FIXME wording: HFR is part of DCI/SMPTE
-                # bitrate
-                if picture_bitrate_max_mbs
-                  if picture_bitrate_max_mbs > PictureBitrateMaxDCI
-                    if picture_bitrate_max_mbs > PictureBitrateMaxHFR
-                      errors << "#{ cpl_reel }: #{ asset.node_name } bitrate maximum #{ meta[ 'Max BitRate' ] } exceeds DCI and HFR maxima (#{ PictureBitrateMaxDCI } and #{ PictureBitrateMaxHFR } Mb/s) ❌"
-                      cpl_errors = true
-                    # FIXME
-                    elsif picture_bitrate_max_mbs <= PictureBitrateMaxHFR
-                      errors << "#{ cpl_reel }: #{ asset.node_name } bitrate maximum #{ meta[ 'Max BitRate' ] } exceeds DCI maximum (#{ PictureBitrateMaxDCI } Mb/s) ❌"
-                      cpl_errors = true
-                      hints << "#{ cpl_reel }: #{ asset.node_name } bitrate maximum #{ meta[ 'Max BitRate' ] } exceeds DCI maximum (#{ PictureBitrateMaxDCI } Mb/s). Playback might fail on DCI systems. Playback might work on HFR systems"
-                    end
+                if [MStr::Pictures, MStr::Stereoscopic_pictures].include?(meta['EssenceType'])
+                  policy, reason = Jpeg2000Headers.size_policy(meta, Jpeg2000Headers.codestream_rate(meta))
+                  limit = Jpeg2000Headers.peak_limit(policy)
+                  prefix = "#{cpl_reel}: #{asset.node_name} bitrate maximum #{meta['Max BitRate']}"
+                  if limit && picture_bitrate_max_mbs && picture_bitrate_max_mbs > limit
+                    errors << "#{prefix} exceeds #{policy == :phfr ? 'ISDCF P-HFR' : 'cinema profile'} maximum (#{limit} Mb/s) ❌"
+                    cpl_errors = true
+                  elsif !limit && picture_bitrate_max_mbs && picture_bitrate_max_mbs > PictureBitrateMaxDCI
+                    hints << "#{prefix} exceeds the ordinary cinema budget; applicable limit unchecked: #{reason}"
+                  elsif policy == :cinema && picture_bitrate_max_mbs && picture_bitrate_max_mbs > PictureBitrateMaxDCISafe
+                    hints << "#{prefix} exceeds suggested safe maximum #{PictureBitrateMaxDCISafe} Mb/s"
                   end
-                  if picture_bitrate_max_mbs > PictureBitrateMaxDCISafe and picture_bitrate_max_mbs <= PictureBitrateMaxDCI
-                    hints << "#{ cpl_reel }: #{ asset.node_name } bitrate maximum #{ meta[ 'Max BitRate' ] } exceeds suggested safe maximum #{ PictureBitrateMaxDCISafe } Mb/s. Playback might fail on DCI systems"
-                  end
-                end
-                if picture_bitrate_avg_mbs
-                  if picture_bitrate_avg_mbs > PictureBitrateMaxDCISafe and picture_bitrate_avg_mbs <= PictureBitrateMaxDCI
-                    hints << "#{ cpl_reel }: #{ asset.node_name } bitrate average #{ meta[ 'Average BitRate' ] } exceeds suggested safe average #{ PictureBitrateMaxDCISafe } Mb/s. Playback might fail on DCI systems"
+                  if policy == :cinema && picture_bitrate_avg_mbs && picture_bitrate_avg_mbs > PictureBitrateMaxDCISafe
+                    hints << "#{cpl_reel}: #{asset.node_name} bitrate average #{meta['Average BitRate']} exceeds suggested safe average #{PictureBitrateMaxDCISafe} Mb/s"
                   end
                 end
                 if sane_IntrinsicDuration_EntryPoint_Duration == true
@@ -2052,6 +2075,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
                 cpl_referenced_assets_types << MStr::AssetTypeInterop
 
                 subtitle_result = inspect_subtitle_document(xml, asset_file, dict, {
+                  resource_root: context.dig(:asset_roots, dict[asset_id]),
                   document_id: asset_id, reel: reel_no, kind: asset.node_name,
                   edit_rate: edit_rate, intrinsic: intrinsic_duration,
                   entry_point: entry_point, duration: duration,
@@ -2092,6 +2116,12 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
 
           end # File.exist?
 
+        elsif context[:unresolved_assets]&.key?(asset_id)
+          broken_assets << asset_id
+          cpl_referenced_assets << { asset_id => false }
+          cpl_referenced_assets_types << MStr::AssetTypeUnknown
+          meta_report = "Referenced asset has an unresolved AssetMap mapping; content unchecked"
+          cpl_referenced_assets_encrypted_inferred_from_key_id << asset_id if cpl_key_id
         else # ok case: Supplemental/VF/External
 
           case asset.node_name
@@ -2351,17 +2381,10 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
     cpl_errors = true
   end
 
-  # Check consistency of decomposition levels in picture essence
-  if composition_picture_decomposition_levels.uniq.size == 1 and composition_picture_decomposition_levels.first != nil
-    # we're good
-  elsif composition_picture_decomposition_levels.uniq.size == 1 and composition_picture_decomposition_levels.first == nil
-    errors << "CPL #{ cpl_id }: Failed to read DecompositionLevels from picture essence. Should not happen ❌"
+  if reel_levels.size > 1 && reel_levels.values.flat_map(&:first).uniq.size > 1
+    details = reel_levels.map { |number, (levels, source)| "Reel #{number}: #{levels.join('/')} (#{source})" }
+    errors << "CPL #{cpl_id}: Inconsistent JPEG2000 decomposition levels across the composition (#{details.join(', ')})"
     cpl_errors = true
-  else
-    unless composition_picture_decomposition_levels.size == 0 # Supplemental/VF/External
-      errors << "CPL #{ cpl_id }: Found inconsistent image DecompositionLevels values across the composition (#{ composition_picture_decomposition_levels.each_with_index.map { |v, index| 'Reel ' + ( index + 1 ).to_s + ': ' + v.to_s }.join( ', ' ) }). This will produce visual artefacts in reel transitions ❌"
-      cpl_errors = true
-    end
   end
 
   # Set up composition_picture_aspect_ratio
@@ -2492,6 +2515,15 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
         hints << "CPL #{ cpl_id }: #{ reels_report.last }"
       end
       cpl_reels_references_complete << false
+    end
+  end
+
+  # SMPTE RDD 52:2020 section 8.3.1: If a MainSubtitle track is present on any reel
+  # it shall be present on all reels. Application profile (Bv2.1), hence a hint
+  if cpl_ns == MStr::Smpte_cpl
+    reels_without_subtitle = reels_references.each_index.reject { |index| reels_references[index][:subtitle] }.map { |index| (index + 1).to_s }
+    if reels_without_subtitle.any? && reels_without_subtitle.size < reels_references.size
+      hints << "CPL #{cpl_id}: MainSubtitle is not referenced in #{plural('Reel', reels_without_subtitle)} #{reels_without_subtitle.join(', ')}. SMPTE RDD 52:2020 8.3.1 (Bv2.1) requires MainSubtitle on all reels if present on any reel"
     end
   end
 

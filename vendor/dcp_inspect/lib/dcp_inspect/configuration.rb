@@ -5,7 +5,7 @@ module DcpInspect
     VERBOSITY_CHOICES = %w[quiet errors hints siginfo info cpl debug dev trace_func].freeze
 
     attr_accessor :check_hashes, :hash_limit, :skip_png_hashes, :image_analysis, :audio_analysis,
-                  :j2k_headers, :schema_validate, :as_asset_store, :verbosity, :tui,
+                  :j2k_headers, :schema_validate, :as_asset_store, :follow_symlinks, :verbosity, :tui,
                   :dump_model
 
     def initialize(
@@ -17,6 +17,7 @@ module DcpInspect
       audio_analysis: true,
       schema_validate: true,
       as_asset_store: false,
+      follow_symlinks: false,
       verbosity: %w[debug dev],
       tui: false,
       dump_model: nil
@@ -29,6 +30,7 @@ module DcpInspect
       @j2k_headers = j2k_headers
       @schema_validate = schema_validate
       @as_asset_store = as_asset_store
+      @follow_symlinks = follow_symlinks
       @verbosity = Array(verbosity).map(&:to_s)
       @tui = tui
       @dump_model = dump_model
@@ -49,6 +51,7 @@ module DcpInspect
       arguments << "--no-j2k-headers" unless j2k_headers
       arguments << "--no-schema" unless schema_validate
       arguments << "--as-asset-store" if as_asset_store
+      arguments << "--symlinks" if follow_symlinks
       arguments.concat(["--verbosity", verbosity.join(",")]) unless verbosity.empty?
       arguments << "--tfs" if tui
       arguments.concat(["--dump-model", dump_model.to_s]) if dump_model

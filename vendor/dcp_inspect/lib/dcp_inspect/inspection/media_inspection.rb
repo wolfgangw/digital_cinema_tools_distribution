@@ -44,7 +44,20 @@ module DcpInspect
           end
         end
 
-        def record_media_headers(result, prefix, errors, hints, report, inspection_run, cpl_model)
+        # A finding position is the 1-based codestream (JPEG2000) or frame (IAB) of
+        # the track file. timeline places it in the composition: the edit unit,
+        # counted from the asset's EntryPoint, after the reels played before it
+        # (SMPTE ST 429-7, CPL EntryPoint and Duration). Stereoscopic track files
+        # carry two codestreams per edit unit (SMPTE ST 429-10). Positions outside
+        # EntryPoint/Duration are in the file but not played by this CPL.
+        def media_finding_position(at, timeline)
+          return at.to_s unless timeline && at.positive?
+          unit = (at - 1) / timeline[:per_unit] - timeline[:entry]
+          return "#{at} outside EntryPoint/Duration" unless unit.between?(0, timeline[:duration] - 1)
+          "#{at} at composition #{Timing.format_position(timeline[:start] + unit / timeline[:rate], timeline[:rate])}"
+        end
+
+        def record_media_headers(result, prefix, errors, hints, report, inspection_run, cpl_model, timeline = nil)
           return false unless result
           summary = media_header_report(result)
           report << "#{prefix}: #{summary}"
@@ -54,12 +67,18 @@ module DcpInspect
           else
             data = result[:data]
             data[:errors].each do |finding|
-              at = finding[:first_frame] || finding[:first_codestream]
-              message = "#{prefix}: #{result[:kind]}: #{finding[:message]} (#{finding[:count]} occurrences#{at ? "; first frame/codestream #{at}" : ''})"
-              errors << message
+              measurement = finding[:max_bytes] ? "; largest observed #{finding[:max_bytes]} bytes" : ''
+              first, last = finding[:first_frame] || finding[:first_codestream], finding[:last_frame] || finding[:last_codestream]
+              span = first ? "; first frame/codestream #{media_finding_position(first, timeline)}" : ''
+              span += "; last #{media_finding_position(last, timeline)}" if last && last != first
+              errors << "#{prefix}: #{result[:kind]}: #{finding[:message]}#{measurement} (#{finding[:count]} occurrences#{span})"
             end
             partial = data[:unknown_elements]&.any? || data[:unchecked_overrides]&.any?
             hints << "#{prefix}: #{result[:kind]} contains elements/overrides outside this inspection's coverage" if partial
+            if data[:unchecked_size_limits]&.any?
+              hints << "#{prefix}: J2K cinema byte limits unchecked: #{data[:unchecked_size_limits].join('; ')}"
+              partial = true
+            end
             if data[:unchecked_descriptor_fields]&.any?
               hints << "#{prefix}: MXF JPEG2000 descriptor/essence comparison unchecked for fields not exposed by metadata inspection: #{data[:unchecked_descriptor_fields].join(', ')}"
               partial = true

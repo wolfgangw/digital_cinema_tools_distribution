@@ -37,19 +37,17 @@ module DcpInspect
       nil
     end
 
-    def assetmap_candidates(root)
+    def assetmap_candidates(root, follow_symlinks: false)
       logical_root = validated_root(root)
-      paths = if backend == :fd
-                fd_files(logical_root, pattern: ASSETMAP_PATTERN, case_sensitive: true)
-              else
-                ruby_files(logical_root)
-              end
-
-      paths.filter_map do |path|
-        next unless ASSETMAP_FILENAMES.include?(File.basename(path))
-
-        Pathname.new(path).relative_path_from(Pathname.new(logical_root)).to_s
-      end.then { |candidates| sort_paths(candidates) }
+      candidates = relative_assetmaps(logical_root)
+      if follow_symlinks && (candidates & ASSETMAP_FILENAMES).empty?
+        linked_roots(logical_root).each do |target, name|
+          relative_assetmaps(target).each { |path| candidates << File.join(name, path) }
+        rescue *FILESYSTEM_ERRORS, TraversalError => error
+          @warnings << "#{File.join(logical_root, name)}: #{error.message}"
+        end
+      end
+      sort_paths(candidates)
     end
 
     def files(root)
@@ -59,6 +57,42 @@ module DcpInspect
     end
 
     private
+
+    def relative_assetmaps(root)
+      paths = backend == :fd ? fd_files(root, pattern: ASSETMAP_PATTERN, case_sensitive: true) : ruby_files(root)
+      paths.filter_map do |path|
+        next unless ASSETMAP_FILENAMES.include?(File.basename(path))
+
+        Pathname.new(path).relative_path_from(Pathname.new(root)).to_s
+      end
+    end
+
+    # Each link is an additional starting directory for the ordinary non-following walk.
+    def linked_roots(root)
+      physical_root = File.realpath(root)
+      targets = {}
+      sort_paths(Dir.children(root)).each do |name|
+        link = File.join(root, name)
+        next unless File.symlink?(link)
+
+        target = File.realpath(link)
+        next unless File.directory?(target)
+        next if target == physical_root || target.start_with?(File.join(physical_root, ''))
+        if physical_root.start_with?(File.join(target, ''))
+          @warnings << "#{link}: skipping link to an ancestor of the staging directory"
+        elsif !File.readable?(target) || !File.executable?(target)
+          @warnings << "#{link}: linked directory is not accessible"
+        else
+          targets[target] ||= name
+        end
+      rescue *FILESYSTEM_ERRORS => error
+        @warnings << "#{link}: #{error.message}"
+      end
+      # A linked collection can already include another selected package.
+      targets.reject { |target, _| Pathname(target).parent.ascend.any? { |dir| targets.key?(dir.to_s) } }
+    rescue *FILESYSTEM_ERRORS => error
+      raise TraversalError, "Cannot list staging directory #{root}: #{error.message}"
+    end
 
     def resolve_backend(requested)
       case requested.to_sym

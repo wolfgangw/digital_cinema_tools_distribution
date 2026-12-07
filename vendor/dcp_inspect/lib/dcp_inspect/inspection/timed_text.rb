@@ -43,6 +43,7 @@ module DcpInspect
         inspect_fonts
         inspect_subtitles
         inspect_stereo if @smpte
+        inspect_em_lengths unless @smpte
         inspect_resources
         @summary = { format: @smpte ? 'SMPTE' : 'Interop', count: @subtitles.size,
           first_time_in: @first&.to_s, last_time_out: @last&.to_s,
@@ -73,6 +74,9 @@ module DcpInspect
           add('reel-number.mismatch', "Subtitle ReelNumber #{reel} differs from CPL reel #{@context[:reel]}", @xml.root, :hint)
         end
         add('language.suspicious', 'Subtitle Language contains no alphabetic character', @xml.root, :hint) if !@smpte && !value('Language').to_s.match?(/\p{L}/)
+        # TI CineCanvas defines DCSubtitle Version 1.0 (Rev B 2.1) and 1.1 (Rev C 2.1).
+        version = @xml.root['Version']
+        add('version.invalid', "DCSubtitle Version #{version.inspect} is neither 1.0 nor 1.1") if !@smpte && version && !%w[1.0 1.1].include?(version)
         return unless @smpte
         if @context[:descriptor_namespace] && @namespace != @context[:descriptor_namespace]
           add('namespace.mismatch', "Subtitle namespace #{@namespace} differs from MXF descriptor #{@context[:descriptor_namespace]}")
@@ -87,6 +91,20 @@ module DcpInspect
         expected_type = { 'MainSubtitle' => 'MainSubtitle', 'MainCaption' => 'Caption' }[@context[:kind]]
         if expected_type && value('DisplayType') && value('DisplayType') != expected_type
           add('display-type.mismatch', "Subtitle DisplayType #{value('DisplayType')} does not match #{expected_type}")
+        end
+      end
+
+      # Interop lengths carry an "em" suffix, so the limits which the ST 428-7
+      # schemas express as xs:decimal facets are checked here. TI CineCanvas
+      # Rev C: Font Spacing (2.8), Rt Size, Offset and Spacing (2.13),
+      # Space Size (2.14).
+      def inspect_em_lengths
+        @xml.xpath('//Font/@Spacing | //Rt/@Size | //Rt/@Offset | //Rt/@Spacing | //Space/@Size').each do |attribute|
+          node = attribute.parent
+          em = attribute.value[/\A(-?\d+(?:\.\d+)?)em\z/, 1]&.to_r
+          positive = node.name == 'Rt' && attribute.name == 'Size'
+          next if em && (positive ? em > 0 : em >= -1)
+          add('em-length.invalid', "#{node.name} #{attribute.name} #{attribute.value.inspect} is not an em length #{positive ? 'greater than 0em' : 'of -1em or more'}", node)
         end
       end
 
