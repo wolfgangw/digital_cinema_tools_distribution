@@ -285,11 +285,15 @@ module DcpInspect
           end
           yield result[:frames] if block_given?
         end
-        record.call('No plaintext IAB essence frames found', 0) if result[:frames].zero?
-        expected = Timing.units(meta['ContainerDuration'])
-        record.call("MXF declares #{expected} frames; found #{result[:frames]}", result[:frames]) if expected && expected != result[:frames]
         counts.each { |key, range| result[key] = range }
         result[:errors] = issues.values
+        if result[:frames].zero?
+          result[:errors] << { message: 'No plaintext IAB essence frames found', count: 1 }
+        end
+        expected = Timing.units(meta['ContainerDuration'])
+        if expected && expected != result[:frames]
+          result[:errors] << { message: "MXF declares #{expected} frames; found #{result[:frames]}", count: 1 }
+        end
         result
       rescue MxfEssence::Error, SystemCallError => error
         counts.each { |key, range| result[key] = range }

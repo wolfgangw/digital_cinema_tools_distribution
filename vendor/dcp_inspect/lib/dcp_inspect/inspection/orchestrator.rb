@@ -156,6 +156,8 @@ module DcpInspect
               am_errors = true
             end
 
+            am_errors = true if record_xml_constraints(xml, :assetmap, "AM #{am_id}", errors, hints, inspection_run, assetmap_model)
+
             #
             # Good to go minus possible namespace issue
             #
@@ -420,6 +422,8 @@ module DcpInspect
                   @logger.debug errors.last
                 end
               end
+
+              pkl_errors = true if record_xml_constraints(xml, pkl_namespace == MStr::Smpte_pkl ? :smpte : :interop, "PKL #{pkl_id}", errors, hints, inspection_run, pkl_model)
 
               if @c14n_available
                 signature_result = check_signature( xml )

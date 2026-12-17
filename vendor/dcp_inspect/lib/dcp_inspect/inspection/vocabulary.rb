@@ -9,6 +9,10 @@ module DcpInspect
       Interop_am = 'http://www.digicine.com/PROTO-ASDCP-AM-20040311#'
       Interop_pkl = 'http://www.digicine.com/PROTO-ASDCP-PKL-20040311#'
       Interop_cpl = 'http://www.digicine.com/PROTO-ASDCP-CPL-20040511#'
+      Closed_caption_elements = {
+        Smpte_cpl => ['ClosedCaption', 'http://www.smpte-ra.org/schemas/429-12/2008/TT'],
+        Interop_cpl => ['MainClosedCaption', 'http://www.digicine.com/PROTO-ASDCP-CC-CPL-20070926#']
+      }.freeze
       Composition_metadata_href = [
         'http://isdcf.com/schemas/draft/2011/cpl-metadata',
         'http://www.smpte-ra.org/schemas/429-16/2014/CPL-Metadata'

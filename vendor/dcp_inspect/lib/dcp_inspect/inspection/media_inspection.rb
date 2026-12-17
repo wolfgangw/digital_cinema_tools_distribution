@@ -66,12 +66,14 @@ module DcpInspect
             status = :skipped
           else
             data = result[:data]
+            noun = result[:kind] == :iab ? 'frame' : 'codestream'
             data[:errors].each do |finding|
-              measurement = finding[:max_bytes] ? "; largest observed #{finding[:max_bytes]} bytes" : ''
+              measurement = finding[:max_bytes] ? "; largest #{finding[:max_bytes]} bytes" : ''
+              measurement += ", #{finding[:max_bytes] - finding[:limit_bytes]} bytes over" if finding[:limit_bytes]
               first, last = finding[:first_frame] || finding[:first_codestream], finding[:last_frame] || finding[:last_codestream]
-              span = first ? "; first frame/codestream #{media_finding_position(first, timeline)}" : ''
-              span += "; last #{media_finding_position(last, timeline)}" if last && last != first
-              errors << "#{prefix}: #{result[:kind]}: #{finding[:message]}#{measurement} (#{finding[:count]} occurrences#{span})"
+              span = first ? "; first MXF #{noun} #{media_finding_position(first, timeline)}" : ''
+              span += ", last #{media_finding_position(last, timeline)}" if last && last != first
+              errors << "#{prefix}: #{result[:kind]}: #{finding[:message]}#{measurement} (#{finding[:count]}x#{span})"
             end
             partial = data[:unknown_elements]&.any? || data[:unchecked_overrides]&.any?
             hints << "#{prefix}: #{result[:kind]} contains elements/overrides outside this inspection's coverage" if partial

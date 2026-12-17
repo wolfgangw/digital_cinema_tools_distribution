@@ -257,14 +257,14 @@ module DcpInspect
           return
         end
         frame_limit = (peak_limit(policy) * 1_000_000 / (8 * rate)).floor
-        record.call("Codestream exceeds #{frame_limit} bytes at #{Timing.format_rate(rate)}", length) if length > frame_limit
+        record.call("Codestream exceeds #{frame_limit} bytes at #{Timing.format_rate(rate)}", length, frame_limit) if length > frame_limit
         if policy == :phfr
           # Y is bounded by the entire frame (same 500 Mb/s ceiling).
           # With the component transform, tile parts 1 and 2 carry chroma.
           if header[:component_bytes] && header[:component_transform] == 1
             chroma = header[:component_bytes][1] + header[:component_bytes][2]
             limit = (250_000_000 / (8 * rate)).floor
-            record.call("P-HFR combined chroma exceeds #{limit} bytes at #{Timing.format_rate(rate)}", chroma) if chroma > limit
+            record.call("P-HFR combined chroma exceeds #{limit} bytes at #{Timing.format_rate(rate)}", chroma, limit) if chroma > limit
           else
             reason = 'P-HFR combined chroma allocation unavailable'
             unchecked << reason unless unchecked.include?(reason)
@@ -275,7 +275,7 @@ module DcpInspect
         return unless header[:component_bytes]
         header[:component_bytes].each_with_index do |bytes, index|
           if bytes > component_limit
-            record.call("2K portion of component #{index} exceeds #{component_limit} bytes at #{Timing.format_rate(rate)}", bytes)
+            record.call("2K portion of component #{index} exceeds #{component_limit} bytes at #{Timing.format_rate(rate)}", bytes, component_limit)
           end
         end
       end
@@ -287,11 +287,12 @@ module DcpInspect
           scope: 'Plaintext JPEG2000 headers and tile-part boundaries; compressed packets/pixels unchecked' }
         issues = {}
         rate = codestream_rate(descriptor)
-        record = lambda do |message, measured_bytes = nil|
+        record = lambda do |message, measured_bytes = nil, limit_bytes = nil|
           key = issues.key?(message) || issues.size < 100 ? message : 'Additional distinct JPEG2000 findings omitted'
           item = (issues[key] ||= { message: key, count: 0, first_codestream: result[:codestreams] })
           if measured_bytes && key == message
             item[:max_bytes] = [measured_bytes, item.fetch(:max_bytes, 0)].max
+            item[:limit_bytes] = limit_bytes
           end
           item[:count] += 1; item[:last_codestream] = result[:codestreams]
         end
@@ -316,11 +317,15 @@ module DcpInspect
           end
           yield result[:codestreams] if block_given?
         end
-        record.call('No plaintext JPEG2000 codestreams found') if result[:codestreams].zero?
+        result[:errors] = issues.values
+        if result[:codestreams].zero?
+          result[:errors] << { message: 'No plaintext JPEG2000 codestreams found', count: 1 }
+        end
         expected = Timing.units(descriptor['ContainerDuration'])
         expected *= 2 if expected && descriptor['EssenceType'].to_s.downcase.include?('stereoscopic')
-        record.call("MXF declares #{expected} codestreams; found #{result[:codestreams]}") if expected && expected != result[:codestreams]
-        result[:errors] = issues.values
+        if expected && expected != result[:codestreams]
+          result[:errors] << { message: "MXF declares #{expected} codestreams; found #{result[:codestreams]}", count: 1 }
+        end
         result
       rescue MxfEssence::Error, SystemCallError => error
         result[:errors] = issues.values + [{ message: error.message, count: 1 }]

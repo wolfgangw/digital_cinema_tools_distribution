@@ -11,6 +11,7 @@ require_relative "composition_audio_inspection"
 require_relative "audio_channels"
 require_relative "picture_rates"
 require_relative "screen_aspect_ratio"
+require_relative "xml_constraints"
 require_relative "log_writer"
 require_relative "composition_reporting"
 #
@@ -884,6 +885,17 @@ def schema_validation( errors, error_status, xml, source_file, id, type_indicato
   return valid, errors, error_status
 end
 
+# Encoding, XML declaration, DOCTYPE, CDATA and prefixes are not seen by
+# schema validation. Returns true if any finding is an error
+def record_xml_constraints(xml, profile, prefix, errors, hints, inspection_run, model)
+  findings = XmlConstraints.findings(xml.source_bytes, xml, profile)
+  findings.each do |severity, message|
+    (severity == :error ? errors : hints) << "#{prefix}: #{message}"
+    inspection_run.add_check(model, :xml_constraints, severity, "#{prefix}: #{message}") if model
+  end
+  findings.any? { |severity, _message| severity == :error }
+end
+
 def check_signature( xml )
   DC_Signature_Verification.new(xml, desired_role: %w[CompositionPlaylist PackingList].include?(xml.root.name) ? 'CS' : nil)
 end
@@ -1277,6 +1289,9 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
     end
   end
 
+  # Check XML constraints
+  cpl_errors = true if record_xml_constraints(xml, cpl_ns == MStr::Smpte_cpl ? :smpte : :interop, "CPL #{cpl_id}", errors, hints, inspection_run, cpl_model)
+
   # Check signature
   if @c14n_available
     signature_result = check_signature( xml )
@@ -1568,8 +1583,10 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
         reels_references[ index ][ :sound ] = true
       when 'MainSubtitle'
         reels_references[ index ][ :subtitle ] = true if asset.namespace&.href == cpl_ns
-      when 'ClosedCaption'
-        reels_references[ index ][ :caption ] = true
+      when 'ClosedCaption', 'MainClosedCaption'
+        if MStr::Closed_caption_elements[cpl_ns] == [asset.node_name, asset.namespace&.href]
+          reels_references[index][:caption] = true
+        end
       end
 
       # Build a flag collection for naming convention checks: is_stereoscopic?
@@ -1953,7 +1970,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
                   entry_point: entry_point, duration: duration,
                   pkl_id: context[:pkl_id], pkl_asset_ids: context[:pkl_asset_ids],
                   resource_dict: context[:resource_dict]
-                }.merge(subtitle_picture))
+                }.merge(subtitle_picture), data: xml.source_bytes)
                 failed = record_subtitle_findings(subtitle_result, "#{cpl_reel}: DCSubtitle #{asset_id}", errors, hints, inspection_run, cpl_model)
                 cpl_errors ||= failed
                 meta_report = "DCSubtitle, #{subtitle_result[:summary][:count]} subtitles; last TimeOut #{subtitle_result[:summary][:last_time_out]} s"
@@ -2419,7 +2436,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
   title_findings = DcpInspect::Inspection::ContentTitle.compare(title_claims, {
     standard: cpl_type, dimension: composition_summary[:spatiality],
     frame_rate: composition_edit_rate, resolution: composition_summary[:resolution],
-    external_ids: external_ids
+    external_ids: external_ids, tracks: reels_references.flat_map(&:keys)
   })
   title_findings.each { |message| hints << "CPL #{cpl_id}: #{message}" }
   if cpl_model && title_claims[:recognized]
