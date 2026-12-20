@@ -2,6 +2,7 @@
 require_relative 'timed_text'
 require_relative 'timed_text_extraction'
 require_relative 'xml_constraints'
+require_relative 'open_captions'
 
 module DcpInspect
   module Inspection

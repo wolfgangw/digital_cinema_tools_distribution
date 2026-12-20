@@ -879,6 +879,8 @@ module DcpInspect
         # Info summary block
         composition_summaries.each do |composition_summary|
           info << composition_summary_oneliner( composition_summary )
+          reference = composition_summary.dig(:sound, :iab_reference)
+          info << reference[:text] if reference
         end
         info << "#{ AppName } #{ AppVersion } (asdcplib #{ @asdcplib_version }, #{ RubyVersionPlatform }) on #{ datetime_friendly(@run_datetime) } (#{ execution_time })"
         info << "Inspected #{ Pathname( arg ).realpath }"

@@ -24,8 +24,14 @@ module DcpInspect
               progress = lambda do |frame|
                 @logger.cr "#{kind}: #{frame} #{kind == :iab ? 'frames' : 'codestreams'} checked" if (frame % 1000).zero?
               end
-              data = kind == :iab ? Iab.inspect_track(path, meta, &progress) : Jpeg2000Headers.inspect_track(path, meta, &progress)
-              { kind: kind, data: data }
+              if kind == :iab
+                data = Iab.inspect_track(path, meta, &progress)
+                # Cache the per-frame flags locally, export only composition counts.
+                flags = data.delete(:reference_frames)
+                { kind: kind, data: data, reference_frames: flags }
+              else
+                { kind: kind, data: Jpeg2000Headers.inspect_track(path, meta, &progress) }
+              end
             end
           end
         end
@@ -87,7 +93,7 @@ module DcpInspect
             end
             status = data[:errors].any? ? :error : partial ? :hint : :ok
           end
-          inspection_run.add_check(cpl_model, result[:kind], status, "#{prefix}: #{summary}", result) if cpl_model
+          inspection_run.add_check(cpl_model, result[:kind], status, "#{prefix}: #{summary}", result.except(:reference_frames)) if cpl_model
           status == :error
         end
       end

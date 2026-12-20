@@ -9,6 +9,7 @@ module DcpInspect
     # See BROWSER_BACKPORT_LICENSE. No renderer or application-profile verdict.
     module Iab
       class Error < StandardError; end
+      REFERENCE_RATE = 19_200
       RATES = [24, 25, 30, 48, 50, 60, 96, 100, 120, Rational(24_000, 1001)].freeze
       BLOCKS = [8, 8, 8, 4, 4, 4, 2, 2, 2, 8].freeze
       SAMPLES = [2000, 1920, 1600, 1000, 960, 800, 500, 480, 400, 2002].freeze
@@ -70,7 +71,13 @@ module DcpInspect
           @element_count = 0
           reader = Reader.new(io, offset * 8, (offset + length) * 8)
           raise Error, 'Invalid IAB PreambleTag' unless reader.bits(8) == 1
-          reader.skip(reader.bits(32) * 8)
+          @preamble_size = reader.bits(32)
+          if @preamble_size >= 3
+            @preamble_prefix = reader.bits(24)
+            reader.skip((@preamble_size - 3) * 8)
+          else
+            reader.skip(@preamble_size * 8)
+          end
           raise Error, 'Invalid IAB IAFrameTag' unless reader.bits(8) == 2
           size = reader.bits(32)
           raise Error, 'IAFrameLength does not match MXF edit-unit length' unless size * 8 == reader.remaining
@@ -81,6 +88,14 @@ module DcpInspect
           if flat && @header[:max_rendered] != @beds.sum { |bed| bed[:channels] } + @objects.size
             @errors << 'MaxRendered disagrees with unconditional flat bed/object topology'
           end
+        end
+
+        # ST 2098-2 §8.1.3 leaves the payload unspecified. Recognise only the
+        # observed mono PCM convention with an exact number of samples per frame.
+        def reference_pcm?
+          return false unless [0x11010e, 0x110102].include?(@preamble_prefix)
+          samples, remainder = REFERENCE_RATE.divmod(@header[:rate])
+          remainder.zero? && @preamble_size == 3 + 2 * samples
         end
 
         def reserved(reader, count, value)
@@ -250,7 +265,7 @@ module DcpInspect
 
       module_function
       def inspect_track(path, meta = {})
-        result = { frames: 0, parsed_frames: 0, beds: nil, objects: nil, top_level_beds: nil, top_level_objects: nil,
+        result = { frames: 0, parsed_frames: 0, reference_frames: +'', beds: nil, objects: nil, top_level_beds: nil, top_level_objects: nil,
           errors: [], unknown_elements: [], scope: 'IAFrame metadata, boundaries and references; audio payloads and profiles unchecked' }
         counts = {}
         first_header = nil
@@ -262,8 +277,10 @@ module DcpInspect
         MxfEssence.each_packet(path) do |io, key, offset, length|
           next unless MxfEssence.kind(key) == :iab
           result[:frames] += 1
+          reference_pcm = false
           begin
             frame = Frame.new(io, offset, length)
+            reference_pcm = frame.reference_pcm?
             result[:parsed_frames] += 1
             frame.errors.each { |message| record.call(message, result[:frames]) }
             expected_rate = Timing.rate(meta['EditRate'])
@@ -283,6 +300,8 @@ module DcpInspect
           rescue Error => error
             record.call(error.message, result[:frames])
           end
+          # One flag per edit unit, including failed parses, for CPL window counts.
+          result[:reference_frames] << (reference_pcm ? '1' : '0')
           yield result[:frames] if block_given?
         end
         counts.each { |key, range| result[key] = range }

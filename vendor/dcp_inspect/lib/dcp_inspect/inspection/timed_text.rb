@@ -48,6 +48,7 @@ module DcpInspect
         @summary = { format: @smpte ? 'SMPTE' : 'Interop', count: @subtitles.size,
           first_time_in: @first&.to_s, last_time_out: @last&.to_s,
           language: value('Language'), resources: @resources }
+        @context[:caption_track]&.inspected!
       end
 
       def value(name)
@@ -171,6 +172,7 @@ module DcpInspect
                 add('font.reference-missing', "#{label}: undeclared Font ID #{id}", content) if id && !@fonts.key?(id)
                 @runs << { id: id, text: text.text, node: content }
               end
+              @context[:caption_track]&.record(content.text, time_in, time_out, @start)
             end
             align = content['HAlign'] || content['Halign']
             if align && align != 'center' && !%w[ClosedCaption ClosedSubtitle].include?(@context[:kind])
