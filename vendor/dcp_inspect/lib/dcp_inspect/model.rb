@@ -314,10 +314,21 @@ module DcpInspect
 
 
     class CompositionPlaylist < ModelNode
+      # Keep the CLI description for API compatibility. Inspection supplies the
+      # state separately so a wording change cannot change the validation badge.
+      def record_completeness(status, description)
+        @completeness_status, @complete = status, description
+      end
+
+      def complete=(description)
+        record_completeness(nil, description)
+      end
+
       def completeness_status
+        return @completeness_status if @completeness_status
         return :pending if complete.nil?
         return :complete if complete == true || complete.to_s.start_with?('Composition complete')
-        return :external if complete.to_s.include?('Supplemental/VF/External')
+        return :external if complete.to_s.include?('Supplemental/VF/External') || complete.to_s.start_with?('Composition assets unavailable')
         return :warning if complete.to_s.start_with?('Composition warning')
 
         :incomplete
@@ -326,8 +337,8 @@ module DcpInspect
       attr_reader :packing_lists, :reels
       attr_accessor :path, :absolute_path, :present, :namespace, :schema_status,
                     :signature_status, :type, :title, :language, :annotation,
-                    :content_kind, :issue_date, :issuer, :creator, :summary, :summary_details,
-                    :complete
+                    :content_kind, :issue_date, :issuer, :creator, :summary, :summary_details
+      attr_reader :complete
 
       def initialize( run, id )
         super
@@ -348,7 +359,7 @@ module DcpInspect
         @creator = attrs[ :creator ] if attrs.key?( :creator )
         @summary = attrs[ :summary ] if attrs.key?( :summary )
         @summary_details = attrs[:summary_details] if attrs.key?(:summary_details)
-        @complete = attrs[ :complete ] if attrs.key?( :complete )
+        self.complete = attrs[ :complete ] if attrs.key?( :complete )
       end
 
       def add_packing_list( pkl )
@@ -421,7 +432,7 @@ module DcpInspect
 
 
     class ReelAsset
-      attr_reader :reel, :id
+      attr_reader :reel, :id, :exact_edit_rate
       attr_accessor :asset, :kind, :intrinsic_duration, :entry_point, :duration,
                     :edit_rate, :key_id, :details, :resolved
 
@@ -437,6 +448,7 @@ module DcpInspect
         @entry_point = attrs[ :entry_point ] if attrs.key?( :entry_point )
         @duration = attrs[ :duration ] if attrs.key?( :duration )
         @edit_rate = attrs[ :edit_rate ] if attrs.key?( :edit_rate )
+        @exact_edit_rate = attrs[:exact_edit_rate] if attrs.key?(:exact_edit_rate)
         @key_id = attrs[ :key_id ] if attrs.key?( :key_id )
         @details = attrs[ :details ] if attrs.key?( :details )
         @resolved = attrs[ :resolved ] if attrs.key?( :resolved )

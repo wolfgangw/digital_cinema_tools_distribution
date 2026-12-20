@@ -93,7 +93,7 @@ module DcpInspect
             end
             status = data[:errors].any? ? :error : partial ? :hint : :ok
           end
-          inspection_run.add_check(cpl_model, result[:kind], status, "#{prefix}: #{summary}", result.except(:reference_frames)) if cpl_model
+          inspection_run.add_check(cpl_model, result[:kind], status, "#{prefix}: #{summary}", result.except(:reference_frames).merge(summary: summary)) if cpl_model
           status == :error
         end
       end

@@ -230,6 +230,7 @@ def initialize(options:, logger: nil, stdout: $stdout, dashboard: nil, started_a
   @started_at = started_at
   @run_datetime = time_to_datetime(started_at)
   @asdcplib_version = MxfTools.asdcplib_version.join('.')
+  @dashboard.asdcplib_version = @asdcplib_version if @dashboard
   @filesystem_walker = DcpInspect::FilesystemWalker.new
   @schema_store = DcpInspect::XML::SchemaStore.new(XSDDir)
   @document_reader = DcpInspect::XML::DocumentReader.new(
@@ -1198,6 +1199,7 @@ def preview_cpl_model( inspection_run, xml, dict, pkl_id = nil )
       :entry_point => ref[ :entry_point ],
       :duration => ref[ :duration ],
       :edit_rate => ref[ :edit_rate ],
+      :exact_edit_rate => Timing.rate(ref[:edit_rate_ratio]),
       :key_id => ref[ :key_id ],
       :details => 'CPL reference parsed; detailed checks pending',
       :resolved => asset_path ? File.exist?( package( asset_path ) ) : false
@@ -1674,7 +1676,11 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
             if meta
 
               composition_immersive_ids << asset_id if meta['EssenceType'] == MStr::Atmos
-              media_result = inspect_media_headers(asset_file, meta)
+              media_result = with_dashboard_activity('Media inspection', cpl_model, reel_no, asset_id) do
+                inspect_media_headers(asset_file, meta)
+              end
+              # A cached track can be used in several CPL windows.
+              media_result = media_result.merge(reel: reel_no, asset_id: asset_id) if media_result
               # Reel start on the composition timeline. Only known while every asset
               # so far has a sane EditRate/EntryPoint/Duration (timing_complete).
               # Stereoscopic essence: two codestreams per edit unit (SMPTE ST 429-10).
@@ -1952,6 +1958,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
                   pkl_id: context[:pkl_id], pkl_asset_ids: context[:pkl_asset_ids],
                   resource_dict: context[:resource_dict], caption_track: caption_track
                 }.merge(subtitle_picture))
+                subtitle_result.merge!(reel: reel_no, asset_id: asset_id)
                 failed = record_subtitle_findings(subtitle_result, "#{cpl_reel}: SMPTE timed text #{asset_id}", errors, hints, inspection_run, cpl_model)
                 cpl_errors ||= failed
               end
@@ -1989,6 +1996,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
                   pkl_id: context[:pkl_id], pkl_asset_ids: context[:pkl_asset_ids],
                   resource_dict: context[:resource_dict], caption_track: caption_track
                 }.merge(subtitle_picture), data: xml.source_bytes)
+                subtitle_result.merge!(reel: reel_no, asset_id: asset_id)
                 failed = record_subtitle_findings(subtitle_result, "#{cpl_reel}: DCSubtitle #{asset_id}", errors, hints, inspection_run, cpl_model)
                 cpl_errors ||= failed
                 meta_report = "DCSubtitle, #{subtitle_result[:summary][:count]} subtitles; last TimeOut #{subtitle_result[:summary][:last_time_out]} s"
@@ -2066,7 +2074,9 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
       if options.audio_analysis && asset.node_name == 'MainSound'
         window = main_sound_window(asset_file, meta, entry_point, duration, edit_rate, timing_valid)
         sound_windows[index] << window
-        reel_audio = programme_measurement([window], "CPL #{cpl_id.split('-').first} R#{reel_no} MainSound", audio_stats)
+        reel_audio = with_dashboard_activity('Reel loudness', cpl_model, reel_no, asset_id) do
+          programme_measurement([window], "CPL #{cpl_id.split('-').first} R#{reel_no} MainSound", audio_stats)
+        end
         if reel_audio[:error]
           errors << "#{cpl_reel}: MainSound loudness failed: #{reel_audio[:error]}"
           cpl_errors = true
@@ -2085,6 +2095,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
           :entry_point => entry_point,
           :duration => duration,
           :edit_rate => edit_rate&.to_f,
+          :exact_edit_rate => edit_rate,
           :key_id => cpl_key_id,
           :details => meta_report,
           :resolved => asset_file_for_model ? File.exist?( asset_file_for_model ) : false
@@ -2411,7 +2422,7 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
   if cpl_model && (marker_result[:records].any? || marker_result[:errors].any?)
     inspection_run.add_check(cpl_model, :markers, marker_result[:errors].empty? ? :ok : :error,
       marker_result[:errors].empty? ? 'Composition markers checked' : marker_result[:errors].join('; '),
-      { markers: marker_result[:records] })
+      { markers: marker_result[:records], edit_rate: composition_edit_rate&.to_s })
   end
 
   # Check if reels reference both picture and sound. If not report an error for SMPTE CPL and a hint for Interop CPL
@@ -2471,7 +2482,9 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
   end
 
   if options.audio_analysis
-    measurement = composition_audio_measurement(sound_windows, timing_complete, audio_stats)
+    measurement = with_dashboard_activity('Composition loudness', cpl_model) do
+      composition_audio_measurement(sound_windows, timing_complete, audio_stats)
+    end
     audio_failed = record_composition_audio(measurement, cpl_id, report, errors, hints, inspection_run, cpl_model)
     cpl_errors ||= audio_failed
   end
@@ -2510,12 +2523,12 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
   if assets_status_list.include?( false )
     if broken_assets.size != 0
       report << "Composition incomplete ❌: Broken assets: #{ broken_assets.inspect }"
-      cpl_model.complete = report.last if cpl_model
+      cpl_model&.record_completeness(:incomplete, report.last)
       errors << "CPL #{ cpl_id }: Composition incomplete ❌"
       cpl_errors = true
     else
       report << "Composition assets unavailable in selected inspection context"
-      cpl_model.complete = report.last if cpl_model
+      cpl_model&.record_completeness(:external, report.last)
       hints << "CPL #{ cpl_id }: #{ cpl_file }: Composition assets unavailable in selected inspection context"
     end
   elsif cpl_reels_references_complete.include?( false )
@@ -2524,17 +2537,17 @@ def cpl_inspect_xml( xml, dict, audio_stats, package_dir, composition_summaries,
     case composition_type
     when MStr::AssetTypeSmpte
       report << "Composition incomplete ❌: SMPTE reels require both MainPicture or MainStereoscopicPicture and MainSound: #{ plural( 'Reel', incomplete_reels ) } #{ incomplete_reels.join( ', ' ) } incomplete"
-      cpl_model.complete = report.last if cpl_model
+      cpl_model&.record_completeness(:incomplete, report.last)
       errors << "CPL #{ cpl_id }: #{ report.last }"
       cpl_errors = true
     else
       report << "Composition warning: Reference both MainPicture or MainStereoscopicPicture and MainSound in reels in order to avoid playback issues in the field: See #{ plural( 'reel', incomplete_reels ) } #{ incomplete_reels.join( ', ' ) }"
-      cpl_model.complete = report.last if cpl_model
+      cpl_model&.record_completeness(:warning, report.last)
       hints << "CPL #{ cpl_id }: #{ report.last }"
     end
   else
     report << 'Composition complete ✅'
-    cpl_model.complete = report.last if cpl_model
+    cpl_model&.record_completeness(:complete, report.last)
   end
   if cpl_errors == true
     report << "There were errors ❌. See CPL #{ cpl_id } errors #{ error_output }"
@@ -2595,6 +2608,7 @@ def write_model_dump( options, inspection )
       puts model_json
     else
       File.write( options.dump_model, model_json )
+      tfs_dashboard&.result_path("Model JSON", options.dump_model)
       @logger.info "Wrote inspection model to #{ options.dump_model }"
     end
   rescue Exception => e
@@ -2611,11 +2625,19 @@ def write_result_dump( options, inspection )
     :inspection_run => inspection[ :inspection_run ]&.to_h
   )
   File.write(options.dump_result, JSON.pretty_generate(payload) + "\n")
+  tfs_dashboard&.result_path("Result JSON", options.dump_result)
 rescue Exception => e
   @logger.info "Could not write inspection result #{ options.dump_result.inspect }: #{ e.message }"
   raise DcpInspect::Inspection::Error.new("Could not write inspection result #{options.dump_result.inspect}: #{e.message}", LOGFILE_WRITE_ERROR)
 end
 
+
+def with_dashboard_activity(phase, cpl, reel = nil, asset_id = nil, &work)
+  return yield unless tfs_dashboard && cpl
+
+  subject = reel && cpl.reel(reel).assets.find { |asset| asset.id == asset_id }
+  tfs_dashboard.during(phase, subject || cpl, &work)
+end
 
 def tfs_dashboard
   defined?( @tfs_dashboard ) && @tfs_dashboard ? @tfs_dashboard : nil
@@ -2651,6 +2673,7 @@ def write_logfiles(options, args, environment: ENV)
     begin
       written = LogWriter.write(path, @logger.full_log_blob, append: append, overwrite: overwrite)
       recovery = written[:recovered] ? " (shortened overlong filename requested as #{path.inspect})" : ''
+      tfs_dashboard&.result_path(label, written[:path])
       @logger.info "See #{label} at #{written[:path]}#{recovery}"
     rescue SystemCallError, IOError => error
       message = "Cannot write #{label} at #{path.inspect}: #{error.message}"
