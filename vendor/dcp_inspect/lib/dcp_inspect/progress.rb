@@ -3,6 +3,7 @@
 module DcpInspect
   module Progress
     class Eta
+      include DcpInspect::Support::TimeFormatting
       attr_reader :percentage, :eta, :elapsed
       def initialize( title, width, looks_like, terminal_size, options, logger )
         @title = title
@@ -62,17 +63,8 @@ module DcpInspect
       end
 
       def tail
-        [ time_string( 'ETA', @eta ), time_string( 'Elapsed', @elapsed ) ].join( ' ' )
-      end
-
-      def time_string( head, t )
-        return "%s --:--:--" % head if t.nil?
-        t = t.to_i; s = t % 60; m  = ( t / 60 ) % 60; h = t / 3600
-        "%s %02d:%02d:%02d" % [ head, h, m, s ]
+        ["ETA #{time_string(@eta)}", "Elapsed #{time_string(@elapsed)}"].join(' ')
       end
     end # Eta
-
-
-    # FIXME ugh, this seems clonky
   end
 end

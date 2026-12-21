@@ -9,8 +9,27 @@ module DcpInspect
         DateTime.parse(time.to_s)
       end
 
+      def datetime_friendly(datetime)
+        "#{DateTime::DAYNAMES[datetime.wday]} #{DateTime::ABBR_MONTHNAMES[datetime.month]} #{datetime.day} #{datetime.year} #{'%02d' % datetime.hour}:#{'%02d' % datetime.min}"
+      end
+
       def datetime_friendly_mmmddyyyy(datetime)
         "#{DateTime::ABBR_MONTHNAMES[datetime.month]} #{datetime.day} #{datetime.year}"
+      end
+
+      def time_string(seconds)
+        return "--:--:--" if seconds.nil?
+
+        total = seconds.to_i
+        format("%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
+      end
+
+      def format_duration_short(seconds)
+        total = [seconds.to_f.round, 0].max
+        hours = total / 3600
+        minutes = (total % 3600) / 60
+        secs = total % 60
+        hours.positive? ? format("%d:%02d:%02d", hours, minutes, secs) : format("%02d:%02d", minutes, secs)
       end
 
       def distance_of_time_in_words(from_time, to_time = 0, include_seconds = false, _options = {})
@@ -34,11 +53,23 @@ module DcpInspect
         end
       end
 
-      private
-
       def amount(item, count)
-        "#{count} #{item}#{count == 1 ? '' : 's'}"
+        n = count.is_a?(Array) || count.is_a?(Hash) ? count.size : count
+        return unless n.integer?
+
+        "#{n} #{item}#{pl(n)}"
       end
+
+      def plural(item, count)
+        "#{item}#{pl(count)}"
+      end
+
+      def pl(count)
+        n = count.is_a?(Array) || count.is_a?(Hash) ? count.size : count
+        n != 1 ? 's' : '' if n.integer?
+      end
+
+      private
 
       def year_distance(from_time, to_time, minutes)
         first_year = from_time.year + (from_time.month >= 3 ? 1 : 0)

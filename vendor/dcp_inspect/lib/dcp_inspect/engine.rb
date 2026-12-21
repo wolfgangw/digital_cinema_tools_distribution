@@ -6,8 +6,16 @@ require "tempfile"
 
 module DcpInspect
   module Engine
+    def self.validate_configuration!(configuration)
+      return unless configuration.is_a?(CLI::Options)
+
+      selected = CLI::Options::APPLICATION_SETTINGS.select { |key| configuration.public_send(key) }
+      raise ArgumentError, "CLI-only settings: #{selected.join(', ')}" unless selected.empty?
+    end
+
     class Subprocess
       def call(path, configuration:, stdout: $stdout, stderr: $stderr)
+        Engine.validate_configuration!(configuration)
         payload = nil
         process_status = nil
 

@@ -14,6 +14,16 @@ module DcpInspect
 
       module_function
 
+      def identifier(text)
+        text.to_s.split(':', -1).last.to_s.strip
+      end
+
+      def document_id(xml)
+        root = xml.root
+        node = root.element_children.find { |child| child.name == 'Id' && child.namespace&.href == root.namespace&.href }
+        identifier(node&.text)
+      end
+
       def normalize_media_type(value)
         type, *parameters = value.to_s.split(";")
         ([type.to_s.strip.downcase] + parameters.map { |p| p.strip.downcase.gsub(/\s*=\s*/, "=") }.sort).join(";")

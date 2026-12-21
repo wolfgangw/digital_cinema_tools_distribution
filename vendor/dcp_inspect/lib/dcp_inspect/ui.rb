@@ -22,7 +22,12 @@ module DcpInspect
       def initialize( prefix, options, io = $stdout )
         @prefix = prefix
         @io = io
-        @full_log = ( options.logfile || options.logfile_autolog || options.logfile_append ? Array.new : nil )
+        if options.respond_to?(:logfile)
+          @logfile = options.logfile
+          @writes_logfile = true if @logfile
+          @writes_autolog = true if options.logfile_autolog
+          @full_log = [] if @logfile || @writes_autolog || options.logfile_append
+        end
 
         @dev, @errors, @hints, @siginfo, @info, @debug, @cr, @cpl = [ false, false, false, false, false, false, false, false ]
         options.verbosity.each do |cutout|
@@ -43,9 +48,6 @@ module DcpInspect
           end
         end
 
-        @writes_logfile = true if options.logfile
-        @writes_autolog = true if options.logfile_autolog
-        @logfile = options.logfile
         @prints_dev, @prints_errors, @prints_hints, @prints_siginfo, @prints_info, @prints_debug, @prints_cr, @prints_cpl = @dev, @errors, @hints, @siginfo, @info, @debug, @cr, @cpl
         @color = Hash.new
         @color[ :dev ] = '32' # green
@@ -120,6 +122,7 @@ module DcpInspect
 
     class TFSRenderer
       include TFSColor
+      include DcpInspect::Support::TimeFormatting
       include Compositions
 
       ANSI_RE = /\e\[[0-9;?]*[ -\/]*[@-~]/
@@ -267,6 +270,25 @@ module DcpInspect
         render
       end
 
+      def report_hash_progress(percent:, eta:, elapsed:)
+        @hash_progress = {
+          percent: percent.to_i.clamp(0, 100),
+          eta: eta.to_s,
+          elapsed: elapsed.to_s
+        }
+        render
+      end
+
+      def report_audio_progress(label:, percent:, current:, total:)
+        @audio_progress = {
+          label: label.to_s,
+          percent: percent.to_i.clamp(0, 100),
+          current: format_duration_short(current),
+          total: format_duration_short(total)
+        }
+        render
+      end
+
       def diagnostic( level, text )
         # Inspection findings are authoritative when attached. Logging the same
         # error during a check and again in the final report must not count twice.
@@ -279,10 +301,16 @@ module DcpInspect
         render
       end
 
-      def track_findings( errors:, hints:, siginfo: )
+      def track_findings(findings = nil, errors: nil, hints: nil, siginfo: nil)
         # Keep the live arrays: the engine appends to these throughout inspection,
         # independently of verbosity or whether a diagnostic was logged yet.
-        @inspection_findings = { :error => errors, :hint => hints, :siginfo => siginfo }
+        if findings
+          @findings_collector = findings
+          @inspection_findings = { :error => findings.errors, :hint => findings.hints, :siginfo => findings.siginfo }
+        else
+          @findings_collector = nil
+          @inspection_findings = { :error => errors, :hint => hints, :siginfo => siginfo }
+        end
         render
       end
 
@@ -1515,7 +1543,12 @@ module DcpInspect
         return @diagnostics unless @inspection_findings
 
         @inspection_findings.flat_map do |level, messages|
-          messages.map { |message| { :level => level, :text => clean_text( message ).strip } }
+          messages.each_with_index.map do |message, index|
+            entry = { :level => level, :text => clean_text( message ).strip }
+            subject = @findings_collector&.subject_for(level, index)
+            entry[:subject] = subject if subject
+            entry
+          end
         end
       end
 
@@ -1595,11 +1628,7 @@ module DcpInspect
       end
 
       def duration_label( seconds )
-        total = seconds.to_i
-        hours = total / 3600
-        minutes = ( total % 3600 ) / 60
-        secs = total % 60
-        hours > 0 ? format( '%d:%02d:%02d', hours, minutes, secs ) : format( '%02d:%02d', minutes, secs )
+        format_duration_short(seconds.to_i)
       end
     end
 

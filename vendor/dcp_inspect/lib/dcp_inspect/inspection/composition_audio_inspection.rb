@@ -71,17 +71,22 @@ module DcpInspect
           text = CompositionAudio.measure(segments, layout) do |written, total|
             percent = written * 100 / total
             if percent != last_percent
-              @logger.cr audio_progress_line(label, percent, seconds * written / total, seconds)
+              current_seconds = seconds * written / total
+              if tfs_dashboard
+                tfs_dashboard.report_audio_progress(label: label, percent: percent, current: current_seconds, total: seconds)
+              else
+                @logger.cr audio_progress_line(label, percent, current_seconds, seconds)
+              end
               last_percent = percent
             end
           end
           stats = parse_ffmpeg_audio_analysis(text)
           unless stats[:integrated_lufs] && stats[:lra_lu] && stats[:true_peak_dbfs] && stats.dig(:pk_lev_db, :overall)
-            raise AudioAnalysis::Error, 'ffmpeg returned incomplete programme measurements'
+            raise CompositionAudio::Error, 'ffmpeg returned incomplete programme measurements'
           end
           @logger.info "#{label}: Audio analysis: Done"
           stats.merge(channel_mapping: layout, reels: segments.size, samples: samples)
-        rescue AudioAnalysis::Error, SystemCallError => error
+        rescue CompositionAudio::Error, SystemCallError => error
           { error: error.message }
         end
 
@@ -115,6 +120,90 @@ module DcpInspect
           report << message
           inspection_run.add_check(cpl_model, :composition_audio, status, message, measurement) if cpl_model
           status == :error
+        end
+
+        def bars(list)
+          level = '█▇▆▅▄▃▂▁'
+          '|' + list.map do |value|
+            if value == '-inf'
+              '.'
+            else
+              magnitude = value.to_f.abs
+              level_index = magnitude.zero? ? 0 : Math.log2(magnitude).to_i.abs.clamp(0, level.size - 1)
+              level[level_index]
+            end
+          end.join('|') + '|'
+        end
+
+        def audio_loudness_state(integrated_lufs)
+          { status: integrated_lufs ? 'MEASURED' : 'UNKNOWN', role: :info, delta: nil }
+        end
+
+        def audio_silent?(stats)
+          peak = stats.dig(:pk_lev_db, :overall)
+          rms = stats.dig(:rms_lev_db, :overall)
+          peak == '-inf' && (rms.nil? || rms == '-inf')
+        end
+
+        def parse_ffmpeg_audio_analysis(stderr)
+          stats = {
+            integrated_lufs: nil,
+            lra_lu: nil,
+            true_peak_dbfs: nil,
+            pk_lev_db: { overall: nil, channels: [] },
+            rms_lev_db: { overall: nil, channels: [] }
+          }
+          in_ebur_summary = false
+          astats_channel = nil
+
+          stderr.to_s.each_line do |line|
+            in_ebur_summary = true if line.include?('Summary:') && line.include?('Parsed_ebur128')
+            if in_ebur_summary && line =~ /^\s*I:\s+(-?\d+(?:\.\d+)?)\s+LUFS/
+              stats[:integrated_lufs] = Regexp.last_match(1).to_f
+              next
+            end
+            if in_ebur_summary && line =~ /^\s*LRA:\s+(-?\d+(?:\.\d+)?)\s+LU/
+              stats[:lra_lu] = Regexp.last_match(1).to_f
+              next
+            end
+            if in_ebur_summary && line =~ /^\s*Peak:\s+(-?\d+(?:\.\d+)?|-inf)\s+dBFS/
+              stats[:true_peak_dbfs] = Regexp.last_match(1)
+              next
+            end
+
+            if line =~ /Parsed_astats_.*Channel:\s+(\d+)/
+              astats_channel = Regexp.last_match(1).to_i
+            elsif line =~ /Parsed_astats_.*Overall/
+              astats_channel = :overall
+            elsif line =~ /Parsed_astats_.*Peak level dB:\s+(-?\d+(?:\.\d+)?|-inf)/
+              value = Regexp.last_match(1)
+              if astats_channel == :overall
+                stats[:pk_lev_db][:overall] = value
+              elsif astats_channel
+                stats[:pk_lev_db][:channels][astats_channel - 1] = value
+              end
+            elsif line =~ /Parsed_astats_.*RMS level dB:\s+(-?\d+(?:\.\d+)?|-inf)/
+              value = Regexp.last_match(1)
+              if astats_channel == :overall
+                stats[:rms_lev_db][:overall] = value
+              elsif astats_channel
+                stats[:rms_lev_db][:channels][astats_channel - 1] = value
+              end
+            end
+          end
+
+          if audio_silent?(stats)
+            stats.merge!(silent: true, status: 'SILENT', role: :muted, delta: nil)
+          else
+            stats.merge!(audio_loudness_state(stats[:integrated_lufs]))
+          end
+          stats
+        end
+
+        def audio_progress_line(label, percent, current_seconds, total_seconds)
+          current = format_duration_short(current_seconds)
+          total = format_duration_short(total_seconds)
+          "#{label}: Audio analysis: #{percent}% #{current}/#{total}"
         end
       end
     end

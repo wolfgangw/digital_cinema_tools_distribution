@@ -1,17 +1,21 @@
 # frozen_string_literal: true
 
 require "optparse"
-require "ostruct"
 
 module DcpInspect
   class CLI
-    class Options
-      VERBOSITY_CHOICES = %w[quiet errors hints siginfo info cpl debug dev trace_func].freeze
+    class Options < DcpInspect::Configuration
+      APPLICATION_SETTINGS = %i[dump_result logfile logfile_append logfile_autolog overwrite_logfile debug].freeze
+      attr_accessor(*APPLICATION_SETTINGS)
+
+      def initialize(**settings)
+        super
+        @overwrite_logfile = @debug = false
+      end
 
       def self.parse(arguments, program_name: File.basename($PROGRAM_NAME))
-        options = defaults
-        parser = build_parser(options, program_name)
-        parser.parse!(arguments)
+        options = new
+        build_parser(options, program_name).parse!(arguments)
         options
       rescue OptionParser::ParseError => error
         warn "Options error: #{error.message}"
@@ -19,46 +23,8 @@ module DcpInspect
       end
 
       def self.from_configuration(configuration)
-        options = defaults
-        options.check_hashes = configuration.check_hashes
-        options.skip_png_hashes = configuration.skip_png_hashes
-        options.check_hashes_limit = configuration.hash_limit || :no_limit
-        options.image_analysis = configuration.image_analysis
-        options.audio_analysis = configuration.audio_analysis
-        options.j2k_headers = configuration.j2k_headers
-        options.schema_validate = configuration.schema_validate
-        options.as_asset_store = configuration.as_asset_store
-        options.follow_symlinks = configuration.follow_symlinks
-        options.verbosity = configuration.verbosity
-        options.dump_model = configuration.dump_model
-        options.tfs = configuration.tui
-        options
+        new(**ATTRIBUTES.to_h { |key| [key, configuration.public_send(key)] })
       end
-
-      def self.defaults
-        OpenStruct.new(
-          check_hashes: true,
-          skip_png_hashes: false,
-          check_hashes_limit: :no_limit,
-          image_analysis: false,
-          audio_analysis: true,
-          j2k_headers: true,
-          schema_validate: true,
-          as_asset_store: false,
-          follow_symlinks: false,
-          verbosity: %w[debug dev],
-          logfile: nil,
-          logfile_append: nil,
-          logfile_autolog: nil,
-          overwrite_logfile: false,
-          dump_model: nil,
-          dump_result: nil,
-          tfs: false,
-          verbosity_choices: VERBOSITY_CHOICES,
-          debug: false
-        )
-      end
-      private_class_method :defaults
 
       def self.build_parser(options, program_name)
         OptionParser.new do |parser|

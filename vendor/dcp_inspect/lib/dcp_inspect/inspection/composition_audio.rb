@@ -2,14 +2,14 @@
 require_relative 'mxf_essence'
 require_relative 'timing'
 require_relative 'pcm_layout'
-require_relative 'audio_analysis'
 
 module DcpInspect
   module Inspection
     # Stream exact CPL PCM windows in reel order into ONE BS.1770/EBU R128
     # measurement. Never average per-reel LUFS and never concatenate WAV headers.
     module CompositionAudio
-      Error = AudioAnalysis::Error
+      class Error < StandardError; end
+      DIAGNOSTIC_LIMIT = 65_536
       PCM = ['060e2b34010201010d010301160101'].pack('H*').freeze
       module_function
       def chunks(segments, opened: [])
@@ -83,7 +83,7 @@ module DcpInspect
                 errors_read.close
               elsif bytes.is_a?(String)
                 diagnostic << bytes
-                diagnostic = diagnostic.byteslice(-AudioAnalysis::DIAGNOSTIC_LIMIT, AudioAnalysis::DIAGNOSTIC_LIMIT) if diagnostic.bytesize > AudioAnalysis::DIAGNOSTIC_LIMIT
+                diagnostic = diagnostic.byteslice(-DIAGNOSTIC_LIMIT, DIAGNOSTIC_LIMIT) if diagnostic.bytesize > DIAGNOSTIC_LIMIT
               end
             end
             if ready && ready[1].include?(input_write)

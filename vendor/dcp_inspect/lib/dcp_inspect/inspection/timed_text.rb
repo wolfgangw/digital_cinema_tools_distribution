@@ -228,7 +228,7 @@ module DcpInspect
               next
             end
             if kind == :image
-              png = File.binread(path, 24)
+              png = File.binread(path, 24) || ''.b
               valid = png.size == 24 && png.start_with?("\x89PNG\r\n\x1a\n".b) && png[12, 4] == 'IHDR'
               width, height = valid ? png[16, 8].unpack('NN') : [0, 0]
               add('image.invalid', "Resource #{resource} has no valid PNG signature/IHDR dimensions", node) unless valid && width > 0 && height > 0

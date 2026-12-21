@@ -200,14 +200,11 @@ module DcpInspect
           # Implicitly checked above
 
           # * 2.1.4 Serial number field non-negative integer less or equal to 64 or 160 bits respectively
-          #
-          case type
-          when :smpte
-            errors << 'Serial number not in valid range ❌' unless 0 <= cert.serial.to_i and cert.serial.to_i <= 2 ** 64
-            hints << "Certificate #{ cert_moniker.inspect } serial number #{ cert.serial.to_i } exceeds Dolby DSS220 erroneous upper limit of 2**32-1" unless cert.serial.to_i < 2 ** 32
-          when :interop
-            errors << 'Serial number not in valid range ❌' unless 0 <= cert.serial.to_i and cert.serial.to_i <= 2 ** 160
-            hints << "Certificate #{ cert_moniker.inspect } serial number #{ cert.serial.to_i } exceeds Dolby DSS220 erroneous upper limit of 2**32-1" unless cert.serial.to_i < 2 ** 32
+          serial = cert.serial.to_i
+          max_serial = { smpte: 2**64, interop: 2**160 }[type]
+          if max_serial
+            errors << 'Serial number not in valid range ❌' unless serial.between?(0, max_serial)
+            hints << "Certificate #{ cert_moniker.inspect } serial number #{ serial } exceeds Dolby DSS220 erroneous upper limit of 2**32-1" unless serial < 2**32
           else
             errors << 'Serial number not checked (Certificate type has not been established) ❌'
           end
@@ -216,25 +213,11 @@ module DcpInspect
           errors << 'Modulus not 2048 bits long ❌' unless cert.public_key.n.to_i.size == 256 # 'n' is modulus (as OpenSSL::BN)
           errors << 'Public exponent not 65537 ❌' unless cert.public_key.e == 65537 # 'e' is public exponent (OpenSSL::BN)
 
-          # 2.1.6 Deleted (in CTP 1.1) section
-
           # 2.1.7 Validity field (not before, not after)
-          #
-          # Note on Ruby version 1.8.7:
-          #
-          # UTC time > jan 19th 2038 is broken in ruby 1.8.7 on 32 bit systems (See https://bugs.ruby-lang.org/issues/5885)
-          # See {"o"=>"DC256.Cinea.Com"} {"ou"=>"Root-CA.DC256.Cinea.Com"} {"cn"=>".Cinea.Root-CA.0"} {"dnq"=>"NFkBZDCGa7KpLK0PhZNCt40dDi8="} {"not_before"=>2006-05-12 16:08:58 UTC} {"not_after"=>2041-05-01 00:00:00 UTC} for a valid X509 cert exceeding 32 bit time_t.
-          # See COFD-3D_FTR-8_C_EN-XX_US_51_2K_20110308_DLB_i3D for a package with NFkBZDCGa7KpLK0PhZNCt40dDi8=.
-          # See DC_Signer_Crypto_Compliance Section 2.1.17 for another spot where this matters.
-          #
-          begin
-            errors << 'Not before field missing ❌' if cert.not_before.nil?
-            errors << 'Not after field missing ❌' if cert.not_after.nil?
-            errors << 'Not before field is not UTC ❌' unless cert.not_before.utc?
-            errors << 'Not after field is not UTC ❌' unless cert.not_after.utc?
-          rescue Exception => e
-            errors << "Internal error: Skip DC_Signer_Crypto_Compliance Section 2.1.7 Validity: RUBY_VERSION #{ RUBY_VERSION } on 32 bit systems broken for UTC times > Jan 19th 2038. Inspect certificate manually ❌" if e.class == ArgumentError
-          end
+          errors << 'Not before field missing ❌' if cert.not_before.nil?
+          errors << 'Not after field missing ❌' if cert.not_after.nil?
+          errors << 'Not before field is not UTC ❌' unless cert.not_before&.utc?
+          errors << 'Not after field is not UTC ❌' unless cert.not_after&.utc?
 
           # Check X.509 extensions
           required_oids = %w( basicConstraints keyUsage authorityKeyIdentifier )
@@ -264,22 +247,13 @@ module DcpInspect
               when 'basicConstraints'
                 if index == 0 # leaf cert
                   errors << "CA true in potential #{ type } leaf certificate ❌" unless values.include?( 'CA:FALSE' )
-                  case type
-                  when :smpte
-                    if values.find { |v| v.match( /pathlen:[^0]/ ) }
-                      errors << "Pathlen present and non-zero in potential #{ type } leaf certificate ❌"
-                    end
-                  when :interop
-                    if values.find { |v| v.match( /pathlen:[^0]/ ) }
-                      errors << "Pathlen present and non-zero in potential #{ type } leaf certificate ❌"
-                    end
+                  if %i[smpte interop].include?(type) && values.any? { |v| v.match?(/pathlen:[^0]/) }
+                    errors << "Pathlen present and non-zero in potential #{ type } leaf certificate ❌"
                   end
                 else # ca's
                   errors << 'basicConstraints not marked critical ❌' unless x.critical?
                   errors << 'CA false for authority certificate ❌' unless values.include?( 'CA:TRUE' )
-                  if ! values.find { |v| v.match( /pathlen:\d+/ ) }
-                    # FIXME If the value in pathlen is negative the regexp above will not match
-                    # and thus trigger the error but the message will be misleading
+                  unless values.any? { |v| v.match?(/pathlen:\d+/) }
                     errors << 'Pathlen missing for authority certificate ❌'
                   end
                 end
@@ -291,78 +265,36 @@ module DcpInspect
           errors << "Extensions #{ required_oids.join( ', ' ) } missing ❌" unless required_oids.empty?
 
           # 2.1.11 Public key thumbprint dnQualifier
-          #
-          if RUBY_VERSION < '1.9.3'
-            # works for rubies < 1.9.3:
-            asn1 = Base64.decode64( cert.public_key.to_pem.split( "\n" )[ 1 .. -2 ].join )
-            dnq_calc = Base64.encode64( OpenSSL::Digest.new( 'sha1', asn1 ).digest ).chomp
-          else
-            # rubies >= 1.9.3 changed the default encoding of public key so do this instead:
-            pkey_der = OpenSSL::ASN1::Sequence( [ OpenSSL::ASN1::Integer( cert.public_key.n ), OpenSSL::ASN1::Integer( cert.public_key.e ) ] ).to_der
-            dnq_calc = Base64.encode64( OpenSSL::Digest.new( 'sha1', pkey_der ).digest ).chomp
-          end
-          #
-          field_dnq = find_field( 'dnQualifier', cert.subject )
-          if field_dnq.empty?
-            errors << 'dnQualifier field missing in subject name ❌'
-          elsif field_dnq.size > 1
-            errors << 'More than 1 dnQualifier field present ❌'
-          else
-            dnq_cert = field_dnq.first[ 1 ]
-            if dnq_cert.empty?
-              errors << 'dnQualifier missing in subject name ❌'
-            end
-            if dnq_calc != dnq_cert
-              errors << 'dnQualifier mismatch ❌'
-            end
+          pkey_der = OpenSSL::ASN1::Sequence([OpenSSL::ASN1::Integer(cert.public_key.n), OpenSSL::ASN1::Integer(cert.public_key.e)]).to_der
+          dnq_calc = Base64.strict_encode64(OpenSSL::Digest::SHA1.digest(pkey_der))
+          dnq_cert = single_name_field(cert.subject, 'dnQualifier',
+            'dnQualifier field missing in subject name ❌',
+            'More than 1 dnQualifier field present ❌', errors)
+          if dnq_cert
+            errors << 'dnQualifier missing in subject name ❌' if dnq_cert.empty?
+            errors << 'dnQualifier mismatch ❌' if dnq_calc != dnq_cert
           end
 
           # 2.1.12 OrganizationName field present in issuer and subject and identical
-          field_o_issuer = find_field( 'O', cert.issuer )
-          field_o_subject = find_field( 'O', cert.subject )
-          if field_o_issuer.empty?
-            errors << 'Organization name field missing in issuer name ❌'
-          elsif field_o_issuer.size > 1
-            errors << 'More than 1 Organization name field present in issuer name ❌'
-          else
-            o_issuer = field_o_issuer.first[ 1 ]
-          end
-          if field_o_subject.empty?
-            errors << 'Organization name missing in subject name ❌'
-          elsif field_o_subject.size > 1
-            errors << 'More than 1 Organization name field present in subject name ❌'
-          else
-            o_subject = field_o_subject.first[ 1 ]
-          end
-          unless o_issuer.nil? and o_subject.nil?
-            if o_issuer != o_subject
-              errors << 'Organization name issuer/subject mismatch ❌'
-            end
+          o_issuer = single_name_field(cert.issuer, 'O',
+            'Organization name field missing in issuer name ❌',
+            'More than 1 Organization name field present in issuer name ❌', errors)
+          o_subject = single_name_field(cert.subject, 'O',
+            'Organization name missing in subject name ❌',
+            'More than 1 Organization name field present in subject name ❌', errors)
+          if (o_issuer || o_subject) && o_issuer != o_subject
+            errors << 'Organization name issuer/subject mismatch ❌'
           end
 
           # 2.1.13 OrganizationUnitName field
-          field_ou_issuer = find_field( 'OU', cert.issuer )
-          field_ou_subject = find_field( 'OU', cert.subject )
-          if field_ou_issuer.empty?
-            errors << 'OrganizationUnit field missing in issuer name ❌'
-          elsif field_ou_issuer.size > 1
-            errors << 'More than 1 OrganizationUnit fields present in issuer name ❌'
-          else
-            ou_issuer = field_ou_issuer.first[ 1 ]
-          end
-          if field_ou_subject.empty?
-            errors << 'OrganizationUnit field missing in subject name ❌'
-          elsif field_ou_subject.size > 1
-            errors << 'More than 1 OrganizationUnit fields present in subject name ❌'
-          else
-            ou_subject = field_ou_subject.first[ 1 ]
-          end
-          if ou_issuer.nil?
-            errors << 'OrganizationUnit name of issuer empty ❌'
-          end
-          if ou_subject.nil?
-            errors << 'OrganizationUnit name of subject empty ❌'
-          end
+          ou_issuer = single_name_field(cert.issuer, 'OU',
+            'OrganizationUnit field missing in issuer name ❌',
+            'More than 1 OrganizationUnit fields present in issuer name ❌', errors)
+          ou_subject = single_name_field(cert.subject, 'OU',
+            'OrganizationUnit field missing in subject name ❌',
+            'More than 1 OrganizationUnit fields present in subject name ❌', errors)
+          errors << 'OrganizationUnit name of issuer empty ❌' if ou_issuer.nil?
+          errors << 'OrganizationUnit name of subject empty ❌' if ou_subject.nil?
 
           # Certificate syntax/base role rules are separate from DCI KDM binding.
           ca = cert.extensions.any? { |ext| ext.oid == 'basicConstraints' && ext.value.match?(/CA:TRUE/) }
@@ -396,7 +328,7 @@ module DcpInspect
             else
               siginfo << "Certificate #{ cert_moniker.inspect } will expire in #{ distance_of_time_in_words( cert_not_after_dt, now_dt ) } (#{ datetime_friendly_mmmddyyyy cert_not_before_dt }-#{ datetime_friendly_mmmddyyyy cert_not_after_dt })"
             end
-          rescue Exception => e
+          rescue StandardError => e
             errors << e.message
           end
 
@@ -415,12 +347,10 @@ module DcpInspect
         # The chain completeness and root ca checks are implicit in crypto_context() which leaves validity containment checks:
         @context.each_with_index do |cert, index|
           break if index == @context.size - 1 # root ca
-          begin
-            if ! ( cert.not_before >= @context[ index + 1 ].not_before and cert.not_after <= @context[ index + 1 ].not_after )
-              context_errors[ cert.subject.to_s ] << "Validity period not contained within parent certificate's validity period ❌"
-            end
-          rescue Exception => e
-            context_errors[ cert.subject.to_s ] << "Internal error: Skip DC_Signer_Crypto_Compliance Section 2.1.17 Chain completeness: RUBY_VERSION #{ RUBY_VERSION } on 32 bit systems broken for UTC times > Jan 19th 2038. Inspect certificate manually ❌" if e.class == ArgumentError
+
+          parent = @context[index + 1]
+          unless cert.not_before >= parent.not_before && cert.not_after <= parent.not_after
+            context_errors[ cert.subject.to_s ] << "Validity period not contained within parent certificate's validity period ❌"
           end
         end
         return context_errors, context_hints, context_siginfo, context_siginfo_expired_certs, types_seen
@@ -436,7 +366,7 @@ module DcpInspect
             check = cert.verify issuer.public_key
             context_errors[ cert.subject.to_s ] << 'Verification with issuer public key failed ❌' if check == false
             verification << check
-          rescue Exception => e
+          rescue StandardError => e
             context_errors[cert.subject.to_s] << "Verification with issuer public key failed: #{e.message}"
             verification << false
           end
@@ -449,7 +379,20 @@ module DcpInspect
       end
 
       def find_field( fieldname, x509_name )
-        x509_name.to_a.find_all { |e| e.first.match '^' + fieldname + '$' }
+        x509_name.to_a.find_all { |e| e.first == fieldname }
+      end
+
+      def single_name_field(x509_name, fieldname, missing_message, multiple_message, errors)
+        fields = find_field(fieldname, x509_name)
+        if fields.empty?
+          errors << missing_message
+          nil
+        elsif fields.size > 1
+          errors << multiple_message
+          nil
+        else
+          fields.first[1]
+        end
       end
 
       def extension_values( string )
@@ -523,82 +466,35 @@ module DcpInspect
       end
 
       def report
-        if @signature_node.size == 1
-          case @reference_digests_check
-          when true
-            @messages << 'Document and SignedInfo match'
-            case @signature_value_check
-            when true
-              @messages << 'Signature value and SignedInfo match'
-            when false
-              @messages << 'Signature value and SignedInfo do not match ❌'
-            end
+        return unless @signature_node.size == 1
 
-          when false
-            @messages << 'Document and SignedInfo do not match ❌'
-            case @signature_value_check
-            when true
-              @messages << 'Signature value and SignedInfo match'
-            when false
-              @messages << 'Signature value and SignedInfo do not match ❌'
-            end
-          end
+        @messages << (@reference_digests_check ? 'Document and SignedInfo match' : 'Document and SignedInfo do not match ❌')
+        @messages << (@signature_value_check ? 'Signature value and SignedInfo match' : 'Signature value and SignedInfo do not match ❌')
 
-          if @reference_digests_check and @signature_value_check
-            @verified = true
-            @messages << if !@identity_errors.empty?
-              'Signature cryptographically verified; Signer identity mismatch ❌'
-            elsif !@crypto&.valid?
-              'Signature cryptographically verified; certificate/content-signer validation failed ❌'
-            else
-              'Signature check: OK ✅'
-            end
+        if @reference_digests_check && @signature_value_check
+          @verified = true
+          @messages << if !@identity_errors.empty?
+            'Signature cryptographically verified; Signer identity mismatch ❌'
+          elsif !@crypto&.valid?
+            'Signature cryptographically verified; certificate/content-signer validation failed ❌'
           else
-            @verified = false
-            @messages << 'Signature check: Verification failure ❌'
+            'Signature check: OK ✅'
           end
+        else
+          @verified = false
+          @messages << 'Signature check: Verification failure ❌'
         end
       end
 
-      #
-      # FIXME
-      # Looking only at the first prefix returned from collect_all_namespaces_href_keys
-      # for a given namespace will fall on its nose when there would be multiple prefixes
-      # for the same namespace. E.g. I think in a Signature it would be entirely valid to
-      # use different prefixes for different portions, all evaluating to the same namespace.
-      #
-      # Good enough for now but ktfim
-      #
       def namespace_prefix( doc, ns )
         doc_ns = doc.collect_all_namespaces_href_keys
-        if doc_ns.key?( ns )
-          doc_ns[ ns ].first.nil? ? 'xmlns' : doc_ns[ ns ].first
-        else
-          'xmlns'
-        end
+        doc_ns.key?(ns) ? (doc_ns[ns].first || 'xmlns') : 'xmlns'
       end
 
       def signature_namespace_and_prefix( doc )
-        # If Signature's namespace is not in doc's namespace collection then it will be either
-        #   * in Ns_Xmldsig declared as default namespace for Signature scope
-        #   * or whacked beyond recognition
-        doc_ns = doc.collect_namespaces
-        if RUBY_VERSION < '1.9'
-          # Hash#index will be deprecated in the ruby 1.9.x series. Is in here for 1.8.x
-          if doc_ns.index( DcpInspect::Inspection::Vocabulary::Ns_Xmldsig )
-            prefix = doc_ns.index( DcpInspect::Inspection::Vocabulary::Ns_Xmldsig ).split( 'xmlns:' ).last
-          else
-            prefix = 'xmlns'
-          end
-        else
-          if doc_ns.key( DcpInspect::Inspection::Vocabulary::Ns_Xmldsig )
-            prefix = doc_ns.key( DcpInspect::Inspection::Vocabulary::Ns_Xmldsig ).split( 'xmlns:' ).last
-          else
-            prefix = 'xmlns'
-          end
-        end
-        sig_ns = { prefix => DcpInspect::Inspection::Vocabulary::Ns_Xmldsig }
-        return sig_ns, prefix
+        key = doc.collect_namespaces.key(DcpInspect::Inspection::Vocabulary::Ns_Xmldsig)
+        prefix = key ? key.split('xmlns:').last : 'xmlns'
+        [{ prefix => DcpInspect::Inspection::Vocabulary::Ns_Xmldsig }, prefix]
       end
 
       # Will return true/false for completing the evaluation
@@ -689,11 +585,11 @@ module DcpInspect
         end
 
         signed_info_digest_calc = b64_enc( digest( sig_digest_algo, signed_info_c14n_xml ) )
-        signed_info_digest_doc  = b64_enc( decode_sig_value( signature_value_doc, sig_digest_algo, pub_k ) )
         @messages << "SignedInfo Digest calc:    #{ signed_info_digest_calc } (SignatureMethod Algorithm=#{ sig_algo })"
-        @messages << "SignedInfo Digest decoded: #{ signed_info_digest_doc  } (SignatureMethod Algorithm=#{ sig_algo })"
-
-        return ( signed_info_digest_calc == signed_info_digest_doc )
+        pub_k.verify(OpenSSL::Digest.new(sig_digest_algo), signature_value_doc, signed_info_c14n_xml)
+      rescue OpenSSL::PKey::PKeyError => error
+        @messages << "Signature verification error ❌: #{ error.message }"
+        false
       end
 
       def check_references( doc, sig_ns, prefix )
@@ -815,57 +711,13 @@ module DcpInspect
         }[ id ]
       end
 
-      def emsa_pkcs1_v1_5_decode( hash_id, m )
-        hash_size = digest( hash_id, '' ).size
-        m[ m.size - hash_size, hash_size ]
-      end
-
-      # See rsa gem
-      def os2ip( octet_string )
-        octet_string.bytes.inject( 0 ) { |n, b| ( n << 8 ) + b }
-      end
-
-      # See rsa gem
-      def i2osp( x, len = nil )
-        raise ArgumentError, 'integer too large' if len && x >= 256 ** len
-        StringIO.open do |buffer|
-          while x > 0
-            b = ( x & 0xFF ).chr
-            x >>= 8
-            buffer << b
-          end
-          s = buffer.string
-          # FIXME
-          if s.respond_to?( :force_encoding )
-            s.force_encoding( Encoding::BINARY )
-          end
-          s.reverse!
-          s = len ? s.rjust( len, "\0" ) : s
-        end
-      end
-
-      # See rsa gem. note the bn modification here
-      def modpow( base, exponent, modulus )
-        result = 1
-        while exponent > 0
-          result = ( base * result ) % modulus unless ( ! exponent.bit_set? 0 )
-          base = ( base * base ) % modulus
-          exponent >>= 1
-        end
-        result
-      end
-
-      def rsavp1( pub_k, s )
-        modpow( s, pub_k.e, pub_k.n )
-      end
-
       def extract_certs( doc, sig_ns, prefix )
         certs = Array.new
         doc.xpath( "//#{ prefix }:X509Certificate", sig_ns ).each do |c|
           begin
             pem = pemify( c.text )
             certs << OpenSSL::X509::Certificate.new( pem )
-          rescue Exception => e
+          rescue StandardError => e
             @messages << e.inspect
           end
         end
@@ -878,11 +730,6 @@ module DcpInspect
           string.gsub( /[\r ]+/, '' ).split( "\n" ).join.split( /(.{64})/ ).reject { |e| e.empty? },
           '-----END CERTIFICATE-----'
         ].flatten.join( "\n" )
-      end
-
-      def decode_sig_value( value, sig_digest_algo, pub_k )
-        m = rsavp1( pub_k, os2ip( value ) )
-        emsa_pkcs1_v1_5_decode( sig_digest_algo, i2osp( m, pub_k.n.to_i.size ) )
       end
 
       def strip_signature( doc, sig_ns, prefix )
@@ -912,7 +759,10 @@ module DcpInspect
       end
 
       def extract_signature_value( doc, sig_ns, prefix )
-        b64_dec( doc.at_xpath( "//#{ prefix }:SignatureValue", sig_ns ).text.split( "\n" ).join )
+        node = doc.at_xpath( "//#{ prefix }:SignatureValue", sig_ns )
+        return nil unless node
+
+        b64_dec( node.text.delete("\r\n") )
       end
 
     end # DC_Signature_Verification

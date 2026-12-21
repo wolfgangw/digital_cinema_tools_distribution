@@ -4,9 +4,14 @@ module DcpInspect
   class Configuration
     VERBOSITY_CHOICES = %w[quiet errors hints siginfo info cpl debug dev trace_func].freeze
 
-    attr_accessor :check_hashes, :hash_limit, :skip_png_hashes, :image_analysis, :audio_analysis,
-                  :j2k_headers, :schema_validate, :as_asset_store, :follow_symlinks, :verbosity, :tui,
-                  :dump_model
+    ATTRIBUTES = %i[
+      check_hashes hash_limit skip_png_hashes image_analysis audio_analysis
+      j2k_headers schema_validate as_asset_store follow_symlinks verbosity tui dump_model
+    ].freeze
+    attr_accessor(*ATTRIBUTES)
+
+    alias tfs tui
+    alias tfs= tui=
 
     def initialize(
       check_hashes: true,
@@ -35,6 +40,18 @@ module DcpInspect
       @tui = tui
       @dump_model = dump_model
       validate!
+    end
+
+    def check_hashes_limit
+      @hash_limit || :no_limit
+    end
+
+    def check_hashes_limit=(value)
+      @hash_limit = value == :no_limit ? nil : value
+    end
+
+    def verbosity_choices
+      VERBOSITY_CHOICES
     end
 
     def self.quick(**overrides)
