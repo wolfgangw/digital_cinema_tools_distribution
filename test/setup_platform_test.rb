@@ -202,4 +202,35 @@ class SetupPlatformTest < Minitest::Test
     refute status.success?
     assert_includes error, 'setup will not compile a private Ruby'
   end
+
+  def test_compatible_asdcplib_does_not_touch_its_patched_checkout
+    section = File.read(SETUP).split("# asdcplib\n", 2).last
+                  .split('fi # asdcplib installed or built', 2).first + "fi\n"
+    Dir.mktmpdir do |dir|
+      checkout = File.join(dir, 'asdcplib')
+      FileUtils.mkdir_p(File.join(checkout, '.git'))
+      cmake = File.join(checkout, 'CMakeLists.txt')
+      patched = "cmake_minimum_required(VERSION 3.5)\n"
+      File.write(cmake, patched)
+      code = <<~BASH
+        set -e
+        libdir="$1"
+        asdcplib_dir="$1/asdcplib"
+        asdcplib_version=2.13.2
+        errors=()
+        command_exists() { return 0; }
+        asdcp-info() { echo 'asdcplib 2.13.2'; }
+        location_exists() { [[ -e $1 ]]; }
+        location_is_git_repo() { [[ -d $1/.git ]]; }
+        git() { echo unexpected-git >&2; exit 99; }
+        remove_if_exists() { echo unexpected-rebuild >&2; exit 98; }
+        #{section}
+        [[ ${#errors[@]} == 0 ]]
+      BASH
+      output, error, status = shell(code, dir)
+      assert status.success?, error
+      assert_includes output, 'asdcplib: OK (2.13.2)'
+      assert_equal patched, File.read(cmake)
+    end
+  end
 end

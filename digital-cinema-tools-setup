@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-setup_version='v2.2026.10.15'
+setup_version='v2.2026.12.21'
 #
 # Usage:
 #
@@ -904,17 +904,8 @@ cd $libdir
 if command_exists asdcp-info && command_exists asdcp-unwrap && command_exists kmuuidgen && [[ "$(asdcp-info -V 2>&1)" == *"$asdcplib_version"* ]]
 then
   echo "asdcplib: OK ($asdcplib_version)"
-  if location_exists $asdcplib_dir && location_is_git_repo $asdcplib_dir
-  then
-    cd $asdcplib_dir
-    git checkout master
-    if ! git pull
-    then
-      errors+=("asdcplib: Failed to pull updates") && echo_last errors[@]
-    fi
-  else
-    echo "asdcplib: Is installed but repo $asdcplib_dir not found. Not changing anything"
-  fi
+  # Reuse the installed release. Pulling source neither updates its binaries
+  # nor respects the release tag and build-time CMake patches.
 else
   echo "asdcplib: Installing $asdcplib_version ..."
   remove_if_exists $asdcplib_dir
